@@ -1,0 +1,11 @@
+geography,year,series_type,population_including_undercount,population_excluding_undercount,institutional_population,population_excluding_institutional,total_households
+Clarington,2006,Historical,81010,77820,710,77110,26870
+Clarington,2011,Historical,88010,84550,820,83730,29880
+Clarington,2016,Historical,95790,92010,820,91190,32840
+Clarington,2021,Historical,105270,101430,700,100730,35980
+Clarington,2026,Forecast,123730,119220,860,118360,42840
+Clarington,2031,Forecast,143970,138720,1050,137670,50450
+Clarington,2036,Forecast,162640,156710,1230,155480,57550
+Clarington,2041,Forecast,180250,173680,1400,172280,64380
+Clarington,2046,Forecast,200480,193170,1590,191580,72240
+Clarington,2051,Forecast,221020,212960,1780,211180,80170

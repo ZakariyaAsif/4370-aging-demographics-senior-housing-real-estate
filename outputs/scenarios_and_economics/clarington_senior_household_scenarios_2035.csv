@@ -1,0 +1,3 @@
+geography,projection_year,scenario,senior_population,senior_headship_rate,assumed_senior_renter_share,estimated_senior_households,estimated_senior_renter_households,estimated_senior_households_rounded,estimated_senior_renter_households_rounded
+Clarington,2035,Interpolated HNA headship trend,30126,0.5384,0.1501416430594901,16219.8384,2435.273187535411,16220,2435
+Clarington,2035,Constant HNA 2021 headship rate,30126,0.559,0.1501416430594901,16840.434,2528.4504305949013,16840,2528

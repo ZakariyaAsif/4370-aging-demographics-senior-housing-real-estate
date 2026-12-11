@@ -1,0 +1,4 @@
+geography,historical_benchmark_year,scenario_year,share_benchmark,senior_renter_share_percent,illustrative_2035_senior_households,illustrative_2035_senior_renter_households,illustrative_2035_senior_renter_households_rounded,hypothetical_project_units
+Clarington,2021,2035,Observed 2021 census share,15.01416430594901,16219.8384,2435.273187535411,2435,45
+Clarington,2021,2035,Quadratic held-out 2021 prediction,15.187059733392289,16219.8384,2463.3165464677,2463,45
+Clarington,2021,2035,Quadratic full-sample 2021 fitted share,15.581966917045476,16219.8384,2527.3698534862383,2527,45

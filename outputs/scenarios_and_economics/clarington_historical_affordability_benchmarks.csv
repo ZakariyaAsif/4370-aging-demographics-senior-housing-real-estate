@@ -1,0 +1,3 @@
+geography,income_year,household_group,income_measure,annual_income,source,assumed_shelter_cost_share,monthly_shelter_cost_threshold
+Clarington,2020,All households,Median annual before-tax household income,112000,"Clarington Housing Needs Assessment (2025), section 3.1.1, p. 36",0.3,2800
+Clarington,2020,Renter households,Median annual before-tax household income,67000,"Clarington Housing Needs Assessment (2025), section 3.1.1, p. 36",0.3,1675

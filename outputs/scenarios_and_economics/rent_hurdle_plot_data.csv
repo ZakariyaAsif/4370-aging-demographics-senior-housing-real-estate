@@ -1,0 +1,17 @@
+unit_type,hard_cost_per_sq_ft,dc_scenario,required_monthly_rent,cost_case,charge_case
+1 bedroom,245,Updated published rates; no rental reduction,2866.106659616584,"Low hard cost
+$245/sq. ft.",No reduction
+1 bedroom,245,Updated rates; conditional rental reductions,2797.5287447306887,"Low hard cost
+$245/sq. ft.",Conditional rental reduction
+1 bedroom,390,Updated published rates; no rental reduction,4114.954987933512,"High hard cost
+$390/sq. ft.",No reduction
+1 bedroom,390,Updated rates; conditional rental reductions,4046.377073047617,"High hard cost
+$390/sq. ft.",Conditional rental reduction
+2 bedrooms,245,Updated published rates; no rental reduction,2933.07176848613,"Low hard cost
+$245/sq. ft.",No reduction
+2 bedrooms,245,Updated rates; conditional rental reductions,2862.8915658692563,"Low hard cost
+$245/sq. ft.",Conditional rental reduction
+2 bedrooms,390,Updated published rates; no rental reduction,4211.0987960628,"High hard cost
+$390/sq. ft.",No reduction
+2 bedrooms,390,Updated rates; conditional rental reductions,4140.918593445926,"High hard cost
+$390/sq. ft.",Conditional rental reduction
