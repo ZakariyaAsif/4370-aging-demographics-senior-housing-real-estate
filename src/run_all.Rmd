@@ -1,0 +1,6260 @@
+# Aging Demographics and Senior Rental Housing: Reproducible Analysis
+
+**author**: Zakariya Asif
+
+## Reproducibility instructions
+
+This file combines the four numbered scripts in order. The project root is the folder containing `raw_data/`, `processed_data/`, `outputs/`, `src/`, and `supplementary_research/`; the R Markdown file is in `src/`. Extract the project completely before running. The root folder itself can be renamed if its internal structure remains unchanged.
+
+**Software and Packages.**\
+R 4.6.1 was used. RStudio is recommended; knitting to HTML requires `knitr`, `rmarkdown` and Pandoc (included with RStudio). Install missing packages once in the R console:
+
+``` r
+install.packages(c(
+  "readr", "dplyr", "tidyr", "readxl", "ggplot2", "scales",
+  "sandwich", "lmtest", "clubSandwich", "knitr", "rmarkdown"
+))
+```
+
+**Run All**\
+Open this file in RStudio, set the working directory to the project root, and choose **Run -> Restart R and Run All Chunks**.\
+Alternatively, choose **Knit** to render HTML. The setup chunk recognizes either the project root or its `src/` subdirectory as the starting working directory. Run all sections in order; section 04 reads exports produced by section 03.
+
+**Required Inputs**\
+Keep the following paths relative to the project root:
+
+- `raw_data/age_of_primary_household_maint_by_tenure_98-10-0232-01_extract/98100232.csv` and `98100232_MetaData.csv` (the first file is large and must already be extracted).
+- `raw_data/98-401-X2021021_eng_CSV.zip` and the extracted `raw_data/2021_92-151_X.csv` geographic attribute file.
+- `raw_data/statscan_cpi_monthly_jan2020_to_latest_available_month_1810000401-eng.csv` and `raw_data/boc_bond_yields_2y_5y_10y_daily-2019-12-26-ed-2026-12-09.csv`.
+- `processed_data/durham_age_population_projections_extract.xlsx` and `processed_data/growth_study_and_housing_assessment_manual_extract.xlsx` (manually prepared inputs; not recreated by section 01).
+
+Section 01 rebuilds its analysis CSVs in `processed_data/`; all sections write figures and tables to `outputs/`. Existing files at the same paths are overwritten. R Markdown rendering may also produce an HTML file and support files. The analysis reads local inputs and does not download missing data; package installation requires internet access. Keep a backup if previous results must be retained.
+
+**Sections Overview**\
+01 prepares and joins census data; 02 summarizes and visualizes the sample; 03 fits and validates the regression models; 04 develops demographic, affordability and illustrative economics scenarios. Estimates are exploratory and conditional, not forecasts of project capture or a development appraisal.
+
+## Setup
+
+```{r setup, include=FALSE}
+# Recognize either the project root or src as the starting directory.
+if (file.exists(file.path("src", "01_prepare_data.R"))) {
+  project_root <- normalizePath(".", mustWork = TRUE)
+} else if (file.exists(file.path("..", "src", "01_prepare_data.R"))) {
+  project_root <- normalizePath("..", mustWork = TRUE)
+} else {
+  stop("Set the working directory to the project root or its src folder.")
+}
+
+# root.dir controls subsequent chunks when knitting; setwd also supports
+# an interactive Run All Chunks session.
+knitr::opts_knit$set(root.dir = project_root)
+setwd(project_root)
+
+# Stop with a clear message before loading packages if any are missing.
+required_packages <- c(
+  "readr", "dplyr", "tidyr", "readxl", "ggplot2", "scales",
+  "sandwich", "lmtest", "clubSandwich", "knitr", "rmarkdown")
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+
+if (length(missing_packages) > 0) {
+  stop("Install missing packages: ", paste(missing_packages, collapse = ", "))
+}
+
+library(readr)
+library(dplyr)
+library(tidyr)
+library(readxl)
+library(ggplot2)
+library(sandwich)
+library(lmtest)
+library(clubSandwich)
+
+knitr::opts_chunk$set(echo = TRUE, error = FALSE)
+```
+
+## 1. Data Preparation
+
+```{r data-preparation}
+# Extracting relevant Ontario municipality data from CSV download.
+
+# ---------------------------------------------------------------------------
+# 1. File paths
+# ---------------------------------------------------------------------------
+
+# Working directory: Final report/
+raw_file <- file.path(
+  "raw_data",
+  "age_of_primary_household_maint_by_tenure_98-10-0232-01_extract",
+  "98100232.csv"
+)
+
+metadata_file <- file.path(
+  "raw_data",
+  "age_of_primary_household_maint_by_tenure_98-10-0232-01_extract",
+  "98100232_MetaData.csv"
+)
+
+output_dir <- "processed_data"
+
+# Stop immediately if a path is incorrect.
+stopifnot(file.exists(raw_file))
+stopifnot(file.exists(metadata_file))
+
+# ---------------------------------------------------------------------------
+# 2. Assigning clear names to the raw CSV columns
+# ---------------------------------------------------------------------------
+
+column_names <- c(
+  "ref_date",
+  "geo",
+  "dguid",
+  "dwelling_type",
+  "household_type",
+  "statistic",
+  "age_maintainer",
+  "coordinate",
+  "total_tenure",
+  "total_tenure_symbol",
+  "owner",
+  "owner_symbol",
+  "renter",
+  "renter_symbol",
+  "band_housing",
+  "band_housing_symbol"
+)
+
+# ---------------------------------------------------------------------------
+# 3. Defining the extraction criteria
+# ---------------------------------------------------------------------------
+
+senior_age_groups <- c(
+  "65 to 74 years",
+  "75 to 84 years",
+  "85 years and over"
+)
+
+ontario_csd_prefix <- "2021A000535"
+
+# ---------------------------------------------------------------------------
+# 4. Reading the large CSV file in chunks and retaining matching rows
+# ---------------------------------------------------------------------------
+
+# A list to hold the filtered part of each chunk.
+filtered_chunks <- list()
+
+# Count chunks that coutain at least one matching row.
+matching_chunk_count <- 0L
+
+# Counting the total number of raw rows processed.
+rows_processed <- 0
+
+extract_chunk <- function(chunk, pos) {
+  
+  # 'pos' is supplied by read_csv_chunked().
+  rows_processed <<- rows_processed + nrow(chunk)
+  
+  keep <- !is.na(chunk$dguid) &
+    startsWith(chunk$dguid, ontario_csd_prefix) &
+    chunk$dwelling_type == "Total - Structural type of dwelling" &
+    chunk$household_type == "Total - Household type including family structure" &
+    chunk$statistic == "Number of private households" &
+    chunk$age_maintainer %in% senior_age_groups
+  
+  # Avoid retaining rows where a filter evaluates to NA.
+  keep[is.na(keep)] <- FALSE
+  
+  selected <- chunk[keep, ]
+  
+  if(nrow(selected) > 0) {
+    matching_chunk_count <<- matching_chunk_count + 1L
+    filtered_chunks[[matching_chunk_count]] <<- selected
+  }
+  
+  # Progress message after approximately each 500,000 rows.
+  if(rows_processed %% 500000 == 0) {
+    message("Rows processed: ", 
+            format(rows_processed, big.mark = ","))
+  }
+}
+
+callback <- SideEffectChunkCallback$new(extract_chunk)
+
+read_csv_chunked(
+  file = raw_file,
+  callback = callback,
+  chunk_size = 50000,
+  
+  # Supplying own column names and skipping the source header.
+  col_names = column_names,
+  skip = 1,
+  
+  # Read values as text initially, including symbols and missing values.
+  col_types = cols(.default = col_character()),
+  
+  # Preserve blank status fields as blank strings.
+  na = character(),
+  
+  show_col_types = FALSE,
+  progress = TRUE
+)
+
+message(
+  "Finished. Raw rows processed: ",
+  format(rows_processed, big.mark = ",")
+)
+
+# ---------------------------------------------------------------------------
+# 5. Combining and inspecting the extracted data
+# ---------------------------------------------------------------------------
+
+if(length(filtered_chunks) == 0) {
+  stop("No matching rows were found. Check the DGUID prefix ",
+       "and the exact category labels in the metadata.")
+}
+
+senior_tenure_extract <- do.call(rbind, filtered_chunks)
+
+# Basic structure
+dim(senior_tenure_extract)
+names(senior_tenure_extract)
+head(senior_tenure_extract)
+
+# Checking the categories that actually survived the filter.
+unique(senior_tenure_extract$dwelling_type)
+unique(senior_tenure_extract$household_type)
+unique(senior_tenure_extract$statistic)
+unique(senior_tenure_extract$age_maintainer)
+
+# Number of distinct geographic identifiers
+length(unique(senior_tenure_extract$dguid))
+
+# Number of rows by age group
+table(senior_tenure_extract$age_maintainer, useNA = "ifany")
+
+# ---------------------------------------------------------------------------
+# 6. Checking Clarington
+# ---------------------------------------------------------------------------
+
+clarington <- senior_tenure_extract[
+  senior_tenure_extract$dguid == "2021A00053518017",
+  c(
+    "geo",
+    "dguid",
+    "age_maintainer",
+    "total_tenure",
+    "total_tenure_symbol",
+    "renter",
+    "renter_symbol"
+  )
+]
+
+clarington
+
+# ---------------------------------------------------------------------------
+# 7. Checking for duplicate municipality / age-group rows
+# ---------------------------------------------------------------------------
+
+duplicate_rows <- duplicated(
+  senior_tenure_extract[
+    ,
+    c("dguid", "age_maintainer")
+  ]
+)
+
+sum(duplicate_rows)
+
+# ---------------------------------------------------------------------------
+# 8. Inspecting symbols and unavailable values
+# ---------------------------------------------------------------------------
+table(senior_tenure_extract$total_tenure_symbol,
+  useNA = "ifany"
+)
+
+table(senior_tenure_extract$renter_symbol,
+      useNA = "ifany")
+
+# Inspecting rows where either required symbol is non-blank.
+flagged_rows <- senior_tenure_extract[
+  senior_tenure_extract$total_tenure_symbol != "" |
+    senior_tenure_extract$renter_symbol != "",
+  c(
+    "geo",
+    "dguid",
+    "age_maintainer",
+    "total_tenure",
+    "total_tenure_symbol",
+    "renter",
+    "renter_symbol"
+  )
+]
+
+head(flagged_rows, 20)
+nrow(flagged_rows)
+
+# ---------------------------------------------------------------------------
+# 9. Saving the filtered extract
+# ---------------------------------------------------------------------------
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+extract_path <- file.path(
+  output_dir,
+  "ontario_senior_household_tenure_extract.csv"
+)
+
+write_csv(
+  senior_tenure_extract,
+  file = extract_path,
+  na = ""
+)
+
+message("Saved extract to: ", normalizePath(extract_path))
+
+# ---------------------------------------------------------------------------
+# 10. Preparing tenure counts and status flags
+# ---------------------------------------------------------------------------
+
+tenure_checked <- senior_tenure_extract |>
+  mutate(
+    
+    # Keeping original text columns; creating separate numeric versions.
+    total_tenure_num = suppressWarnings(
+      as.numeric(total_tenure)
+    ),
+    
+    renter_num = suppressWarnings(
+      as.numeric(renter)
+    ),
+    
+    # A non-blank symbol is flagged for review.
+    # This is deliberately conservative until symbol definitions have been reviewed in the metadata
+    total_flagged = !is.na(total_tenure_symbol) &
+      total_tenure_symbol != "",
+    
+    renter_flagged = !is.na(renter_symbol) &
+      renter_symbol != ""
+  )
+
+# ---------------------------------------------------------------------------
+# 11. Calculating the combined senior-maintainer renter share
+# ---------------------------------------------------------------------------
+
+senior_tenure_by_csd <- tenure_checked |>
+  group_by(dguid) |>
+  summarise(
+    
+    geo = first(geo),
+    
+    n_age_rows = n(),
+    
+    n_age_groups = n_distinct(age_maintainer),
+    
+    any_flag = any(total_flagged | renter_flagged),
+    
+    complete_counts = all(
+      !is.na(total_tenure_num) &
+        !is.na(renter_num)
+    ),
+    
+    # Do not use na.rm = TRUE here:
+    # a missing age-band count should make the sum unavailable.
+    senior_households = sum(total_tenure_num),
+    
+    senior_renter_households = sum(renter_num),
+    
+    .groups = "drop"
+  ) |>
+  mutate(
+    
+    usable_tenure =
+      n_age_rows == 3 &
+      n_age_groups == 3 &
+      !any_flag &
+      complete_counts &
+      !is.na(senior_households) &
+      !is.na(senior_renter_households) &
+      senior_households > 0 &
+      senior_renter_households >= 0 &
+      senior_renter_households <= senior_households,
+    
+    senior_renter_share = if_else(
+      usable_tenure,
+      100 * senior_renter_households / senior_households,
+      NA_real_
+    )
+  )
+
+# ---------------------------------------------------------------------------
+# 12. Checking the combined outcome
+# ---------------------------------------------------------------------------
+
+# Number of subdivisions
+nrow(senior_tenure_by_csd)
+
+# Usable versus unusable rates
+table(senior_tenure_by_csd$usable_tenure,
+  useNA = "ifany")
+
+# Reasons to investigate
+sum(senior_tenure_by_csd$any_flag)
+
+sum(senior_tenure_by_csd$senior_households == 0,
+    na.rm = TRUE)
+
+# Distribution amongst usable subdivisions
+summary(senior_tenure_by_csd$senior_renter_share)
+
+# Checking Clarington
+senior_tenure_by_csd |>
+  filter(dguid == "2021A00053518017")
+
+print(senior_tenure_by_csd |>
+        filter(dguid == "2021A00053518017"),
+      width = Inf)
+
+# Step 13 removed, due to reproducibility constraints.
+
+# ---------------------------------------------------------------------------
+# 14. Original Census Profile source and temporary extraction
+# ---------------------------------------------------------------------------
+
+profile_zip <- file.path(
+  "raw_data",
+  "98-401-X2021021_eng_CSV.zip"
+)
+
+stopifnot(file.exists(profile_zip))
+
+# Inspecting the files inside the ZIP
+profile_zip_contents <- unzip(
+  profile_zip,
+  list=TRUE
+)
+
+profile_zip_contents
+
+# Extracting the profile CSV to a temporary directory
+profile_data_name <- "98-401-X2021021_English_CSV_data.csv"
+
+stopifnot(profile_data_name %in% profile_zip_contents$Name)
+
+profile_temp_dir <- file.path(
+  tempdir(),
+  "adms4370_census_profile"
+)
+
+dir.create(
+  profile_temp_dir,
+  recursive=TRUE,
+  showWarnings = FALSE
+)
+
+unzip(
+  profile_zip,
+  files = profile_data_name,
+  exdir = profile_temp_dir
+)
+
+profile_data_file <- file.path(
+  profile_temp_dir,
+  profile_data_name
+)
+
+stopifnot(file.exists(profile_data_file))
+
+# ---------------------------------------------------------------------------
+# 15. Census Profile column names
+# ---------------------------------------------------------------------------
+
+profile_column_names <- c(
+  "census_year",
+  "dguid",
+  "alt_geo_code",
+  "geo_level",
+  "geo_name",
+  "tnr_sf",
+  "tnr_lf",
+  "data_quality_flag",
+  "characteristic_id",
+  "characteristic_name",
+  "characteristic_note",
+  "c1_count_total",
+  "c1_symbol",
+  "c2_count_men",
+  "c2_symbol",
+  "c3_count_women",
+  "c3_symbol",
+  "c10_rate_total",
+  "c10_symbol",
+  "c11_rate_men",
+  "c11_symbol",
+  "c12_rate_women",
+  "c12_symbol"
+)
+
+# Verifying header separately
+profile_header <- readLines(
+  profile_data_file,
+  n = 1,
+  warn = FALSE
+)
+
+profile_header
+length(profile_column_names)
+
+# ---------------------------------------------------------------------------
+# 16. Extracting the predictor characteristics
+# ---------------------------------------------------------------------------
+
+profile_characteristic_ids <- c(
+  "1",    # Population, 2021
+  "6",    # Population density
+  "24",   # Population aged 65 and over
+  "244"   # Median after-tax household income
+)
+
+profile_chunks <- list()
+profile_matching_chunks <- 0L
+profile_rows_processed <- 0
+
+extract_profile_chunk <- function(chunk, pos) {
+  
+  profile_rows_processed <<-
+    profile_rows_processed + nrow(chunk)
+  
+  keep <- !is.na(chunk$dguid) &
+    startsWith(chunk$dguid, "2021A000535") &
+    chunk$geo_level == "Census subdivision" &
+    chunk$characteristic_id %in% profile_characteristic_ids
+  
+  keep[is.na(keep)] <- FALSE
+  
+  selected <- chunk[keep, ]
+  
+  if (nrow(selected) > 0) {
+    profile_matching_chunks <<-
+      profile_matching_chunks + 1L
+    
+    profile_chunks[[profile_matching_chunks]] <<-
+      selected
+  }
+}
+
+profile_callback <- SideEffectChunkCallback$new(
+  extract_profile_chunk
+)
+
+read_csv_chunked(
+  file = profile_data_file,
+  callback = profile_callback,
+  chunk_size = 50000,
+  
+  col_names = profile_column_names,
+  skip = 1,
+  
+  col_types = cols(.default = col_character()),
+  
+  # Preserve blank symbol fields.
+  na = character(),
+  
+  # Explicit source encoding.
+  locale = locale(encoding = "Windows-1252"),
+  
+  show_col_types = FALSE,
+  progress = TRUE
+)
+
+# Combining extracted rows.
+if(length(profile_chunks) == 0) {
+  stop(
+    "No profile records found. Check the geographic prefix, ",
+    "geographic level and characteristic IDs."
+  )
+}
+
+profile_extract <- do.call(
+  rbind,
+  profile_chunks
+)
+
+message(
+  "Profile rows processed: ",
+  format(profile_rows_processed, big.mark = ",")
+)
+
+dim(profile_extract)
+
+table(
+  profile_extract$characteristic_id,
+  useNA = "ifany"
+)
+
+length(unique(profile_extract$dguid))
+
+# Validation check: characteristic names.
+profile_extract |>
+  distinct(
+    characteristic_id,
+    characteristic_name
+  ) |>
+  arrange(
+    as.integer(characteristic_id)
+  )
+
+# Checking uniqueness of record for each subdivision and selected characteristic.
+profile_duplicates <- profile_extract |>
+  count(
+    dguid,
+    characteristic_id,
+    name = "n"
+  ) |>
+  filter(n > 1)
+
+profile_duplicates
+
+# Checking Clarington against the source
+profile_clarington <- profile_extract |>
+  filter(dguid == "2021A00053518017") |>
+  select(
+    geo_name,
+    characteristic_id,
+    characteristic_name,
+    c1_count_total,
+    c1_symbol,
+    c10_rate_total,
+    c10_symbol,
+    data_quality_flag,
+    tnr_sf,
+    tnr_lf
+  ) |>
+  arrange(as.integer(characteristic_id))
+
+print(
+  profile_clarington,
+  width = Inf
+)
+
+# Inspecting symbols and quality flags
+table(
+  profile_extract$c1_symbol,
+  useNA = "ifany"
+)
+
+table(
+  profile_extract$c10_symbol,
+  useNA = "ifany"
+)
+
+table(
+  profile_extract$data_quality_flag,
+  useNA = "ifany"
+)
+
+# ---------------------------------------------------------------------------
+# 17. Selecting predictor values and corresponding status symbols
+# ---------------------------------------------------------------------------
+
+profile_long <- profile_extract |>
+  mutate(
+    
+    predictor = case_when(
+      characteristic_id == "1"   ~ "population_2021",
+      characteristic_id == "6"   ~ "density",
+      characteristic_id == "24"  ~ "age65_share",
+      characteristic_id == "244" ~ "median_aftertax_income",
+      TRUE ~ NA_character_
+    ),
+    
+    value_text = if_else(
+      characteristic_id == "24",
+      c10_rate_total,
+      c1_count_total
+    ),
+    
+    value_symbol = if_else(
+      characteristic_id == "24",
+      c10_symbol,
+      c1_symbol
+    ),
+    
+    # Keep the source text and symbol as well as the numeric value.
+    value_numeric = suppressWarnings(
+      as.numeric(value_text)
+    )
+  )
+
+# Checking conversion problems
+profile_conversion_issues <- profile_long |>
+  filter(
+    value_text != "",
+    !is.na(value_text),
+    is.na(value_numeric)
+  ) |>
+  select(
+    geo_name,
+    dguid,
+    predictor,
+    value_text,
+    value_symbol
+  )
+
+profile_conversion_issues
+
+# ---------------------------------------------------------------------------
+# 18. Reshaping predictors to one row per subdivision
+# ---------------------------------------------------------------------------
+
+# Constructing numeric predictor table.
+profile_values <- profile_long |>
+  select(
+    dguid,
+    predictor,
+    value_numeric
+  ) |>
+  pivot_wider(
+    names_from = predictor,
+    values_from = value_numeric
+  )
+
+# Creating a parallel table of the corresponding symbols.
+profile_symbols <- profile_long |>
+  select(
+    dguid,
+    predictor,
+    value_symbol
+  ) |>
+  pivot_wider(
+    names_from = predictor,
+    values_from = value_symbol,
+    names_glue = "{predictor}_symbol"
+  )
+
+# Retain geographic information.
+profile_geography <- profile_long |>
+  distinct(
+    dguid,
+    geo_name,
+    geo_level,
+    data_quality_flag,
+    tnr_sf,
+    tnr_lf,
+  )
+
+# Checking to make sure there's one row per subdivision.
+sum(duplicated(profile_geography$dguid))
+sum(duplicated(profile_values$dguid))
+sum(duplicated(profile_symbols$dguid))
+
+# Joining the three pieces.
+profile_predictors <- profile_geography |>
+  left_join(
+    profile_values,
+    by = "dguid"
+  ) |>
+  left_join(
+    profile_symbols,
+    by = "dguid"
+  )
+
+# Inspecting result
+dim(profile_predictors)
+
+names(profile_predictors)
+
+profile_predictors |>
+  filter(dguid == "2021A00053518017") |>
+  print(width = Inf)
+
+# ---------------------------------------------------------------------------
+# 19. Joining the tenure outcome to the original-profile predictors
+# ---------------------------------------------------------------------------
+
+analysis_joined <- senior_tenure_by_csd |>
+  full_join(
+    profile_predictors,
+    by = "dguid"
+  )
+
+# Checking both directions:
+# Tenure subdivision identifiers missing from the profile
+tenure_not_in_profile <- anti_join(
+  senior_tenure_by_csd,
+  profile_predictors,
+  by = "dguid"
+)
+
+# Profile subdivision identifiers missing from the tenure table
+profile_not_in_tenure <- anti_join(
+  profile_predictors,
+  senior_tenure_by_csd,
+  by = "dguid"
+)
+
+nrow(tenure_not_in_profile)
+nrow(profile_not_in_tenure)
+
+tenure_not_in_profile
+profile_not_in_tenure
+
+sum(duplicated(analysis_joined$dguid))
+
+# ---------------------------------------------------------------------------
+# 20. Defining initial analysis criteria
+# ---------------------------------------------------------------------------
+
+analysis_flagged <- analysis_joined |>
+  mutate(
+    
+    # Missing symbols are treated as needing review rather than automatically 
+    # interpreted as clean.
+    population_symbol_ok = 
+      !is.na(population_2021_symbol) &
+      population_2021_symbol == "",
+    
+    density_symbol_ok =
+      !is.na(density_symbol) &
+      density_symbol == "",
+    
+    age_symbol_ok = 
+      !is.na(age65_share_symbol) &
+      age65_share_symbol == "",
+    
+    income_symbol_ok =
+      !is.na(median_aftertax_income_symbol) &
+      median_aftertax_income_symbol == "",
+    
+    population_ok =
+      !is.na(population_2021) &
+      population_2021 >= 5000 &
+      population_symbol_ok,
+    
+    age_ok =
+      !is.na(age65_share) &
+      age65_share >= 0 &
+      age65_share <= 100 &
+      age_symbol_ok,
+    
+    income_ok =
+      !is.na(median_aftertax_income) &
+      median_aftertax_income > 0 &
+      income_symbol_ok,
+    
+    density_ok =
+      !is.na(density) &
+      density >= 0 &
+      density_symbol_ok,
+    
+    outcome_ok =
+      !is.na(usable_tenure) &
+      usable_tenure,
+    
+    include_initial =
+      population_ok &
+      age_ok &
+      income_ok &
+      density_ok &
+      outcome_ok
+  )
+
+# ---------------------------------------------------------------------------
+# 21. Initial sample checks
+# ---------------------------------------------------------------------------
+
+nrow(analysis_flagged)
+
+table(
+  analysis_flagged$outcome_ok,
+  useNA = "ifany"
+)
+
+table(
+  analysis_flagged$population_ok,
+  useNA = "ifany"
+)
+
+table(
+  analysis_flagged$include_initial,
+  useNA = "ifany"
+)
+
+# Non-mutually-exclusive failure counts
+sample_checks <- data.frame(
+  check = c(
+    "No usable tenure outcome",
+    "Population criterion not met",
+    "Age predictor unavailable or flagged",
+    "Income predictor unavailable or flagged",
+    "Density predictor unavailable or flagged"
+  ),
+  
+  n = c(
+    sum(!analysis_flagged$outcome_ok),
+    sum(!analysis_flagged$population_ok),
+    sum(!analysis_flagged$age_ok),
+    sum(!analysis_flagged$income_ok),
+    sum(!analysis_flagged$density_ok)
+  )
+)
+
+sample_checks
+
+# Inspecting Clarington:
+analysis_flagged |>
+  filter(dguid == "2021A00053518017") |>
+  select(
+    dguid,
+    geo,
+    geo_name,
+    population_2021,
+    density,
+    age65_share,
+    median_aftertax_income,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share,
+    outcome_ok,
+    include_initial
+  ) |>
+  print(width = Inf)
+
+# ---------------------------------------------------------------------------
+# 22. Creating and saving analysis-ready datasets
+# ---------------------------------------------------------------------------
+
+analysis_data_initial <- analysis_flagged |>
+  filter(include_initial) |>
+  mutate(
+    
+    # Convenient units for regression interpretation.
+    income_10k = median_aftertax_income / 10000,
+    
+    # Proposed urbanization proxy.
+    log_density = log1p(density)
+  )
+
+# Audit table: includes excluded rows and flags.
+write_csv(
+  analysis_flagged,
+  file.path(
+    output_dir,
+    "ontario_analysis_joined_with_flags.csv"
+  ),
+  na = ""
+)
+
+# Initial complete-case analysis dataset.
+write_csv(
+  analysis_data_initial,
+  file.path(
+    output_dir,
+    "ontario_senior_tenure_analysis_initial.csv"
+  ),
+  na = ""
+)
+
+# ---------------------------------------------------------------------------
+# 23. Inspecting the distribution of senior-household denominators
+# ---------------------------------------------------------------------------
+
+summary(analysis_data_initial$senior_households)
+
+quantile(
+  analysis_data_initial$senior_households,
+  probs = c(0, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 1)
+)
+
+analysis_data_initial |>
+  arrange(senior_households) |>
+  select(
+    geo,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share
+  ) |>
+  print(n = 15, width = Inf)
+
+# ---------------------------------------------------------------------------
+# 24. Inspecting the 10 quality-flagged municipalities
+# ---------------------------------------------------------------------------
+
+quality_flagged <- analysis_data_initial |>
+  filter(data_quality_flag != "00000") |>
+  select(
+    geo,
+    data_quality_flag,
+    tnr_sf,
+    tnr_lf,
+    senior_households,
+    senior_renter_share
+  )
+
+print(
+  quality_flagged,
+  n = Inf,
+  width = Inf
+)
+```
+
+## 2. Descriptive Analysis
+
+```{r descriptive-analysis}
+
+# Importing finalized dataset from Stage 1: Data Preparation.
+
+analysis_data <- read_csv(
+  file.path(
+    "processed_data",
+    "ontario_senior_tenure_analysis_initial.csv"
+  ),
+  col_types = cols( # Explicitly retaining data quality flag as text.
+    data_quality_flag = col_character() 
+  ),
+  show_col_types = FALSE
+)
+
+# Shared source line for the EDA figures.
+eda_source <- paste(
+  "Source: Statistics Canada, 2021 Census of Population,",
+  "Table 98-10-0232-01 and Census Profile 98-401-X2021021;",
+  "author's calculations."
+)
+
+# Quick checks
+dim(analysis_data)
+
+sum(duplicated(analysis_data$dguid))
+
+table(
+  analysis_data$data_quality_flag,
+  useNA = "ifany"
+)
+
+getwd()
+
+# ---------------------------------------------------------------------------
+# 1. Checking the analysis variables
+# ---------------------------------------------------------------------------
+
+# Variables for the planned regression analysis.
+analysis_variables <- c(
+  "senior_renter_share",
+  "age65_share",
+  "median_aftertax_income",
+  "income_10k",
+  "density",
+  "log_density",
+  "senior_households"
+)
+
+# Confirming that all expected variables exist.
+stopifnot(all(
+  analysis_variables %in% names(analysis_data))
+)
+
+# Checking missing values for each analysis variable.
+sapply(analysis_data[analysis_variables],
+       function(x) sum(is.na(x)))
+
+# Range checks for the main variables.
+summary(analysis_data[
+  ,
+  analysis_variables
+])
+
+# ---------------------------------------------------------------------------
+# 2. Numerical summaries
+# ---------------------------------------------------------------------------
+
+# Function to calculate descriptive statistics for one variable.
+describe_variable <- function(x) {
+  data.frame(
+    n = sum(!is.na(x)),
+    missing = sum(is.na(x)),
+    mean = mean(x, na.rm = TRUE),
+    median = median(x, na.rm = TRUE),
+    sd = sd(x, na.rm = TRUE),
+    minimum = min(x, na.rm = TRUE),
+    q1 = unname(quantile(x, 0.25, na.rm = TRUE)),
+    q3 = unname(quantile(x, 0.75, na.rm = TRUE)),
+    maximum = max(x, na.rm = TRUE),
+    iqr = IQR(x, na.rm = TRUE)
+  )
+}
+
+# Variables to include in the descriptive table.
+summary_variables <- c(
+  "senior_renter_share",
+  "age65_share",
+  "median_aftertax_income",
+  "density",
+  "log_density",
+  "senior_households"
+)
+
+# Applying the function to each variable.
+descriptive_summary <- do.call(
+  rbind,
+  lapply(
+    summary_variables,
+    function(variable_name) {
+      result <- describe_variable(
+        analysis_data[[variable_name]]
+      )
+      data.frame(
+        variable = variable_name,
+        result
+      )
+    }
+  )
+)
+
+# Displaying the summary table for inspection.
+print(descriptive_summary,
+      row.names = FALSE)
+
+# ---------------------------------------------------------------------------
+# 3. Distribution of the response variable
+# ---------------------------------------------------------------------------
+
+# Numerical summary
+summary(analysis_data$senior_renter_share)
+
+sd(analysis_data$senior_renter_share,
+   na.rm = TRUE)
+
+IQR(analysis_data$senior_renter_share,
+    na.rm = TRUE)
+
+# Histogram
+plot_senior_renter_hist <- ggplot(
+  analysis_data, aes(x = senior_renter_share)
+  ) +
+  geom_histogram(
+    bins = 20,
+    color = "white",
+    fill = "darkslategray4"
+  ) +
+  labs(
+    title = "Distribution of Senior-Maintainer Household Renter Shares",
+    subtitle = "Ontario census subdivisions in the initial analysis sample",
+    x = "Senior-maintainer renter households (%)",
+    y = "Number of census subdivisions",
+    caption = paste(
+      "Note: Share of households with a primary maintainer aged 65+",
+      "that rent; each census subdivision has equal weight.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# Boxplot
+plot_senior_renter_box <- ggplot(
+  analysis_data, aes(y = senior_renter_share)
+  ) +
+  geom_boxplot(
+    fill = "darkslategray3",
+    colour = "black"
+  ) +
+  labs(
+    title = "Senior-Maintainer Household Renter Shares",
+    y = "Senior-maintainer renter households (%)",
+    x = NULL,
+    caption = paste(
+      "Note: Share of households with a primary maintainer aged 65+",
+      "that rent; each census subdivision has equal weight.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# Identifying lowest and highest observations.
+# Lowest observed senior-maintainer renter shares.
+analysis_data |>
+  arrange(senior_renter_share) |>
+  select(
+    geo,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share
+  ) |>
+  head(10)
+
+# Highest observed senior-maintainer renter shares.
+analysis_data |>
+  arrange(desc(senior_renter_share)) |>
+  select(
+    geo,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share
+  ) |>
+  head(10)
+
+# ---------------------------------------------------------------------------
+# 4. Examining predictor distributions
+# ---------------------------------------------------------------------------
+
+# 4A. Distribution of population aged 65+
+
+plot_65_plus_hist <- ggplot(
+  analysis_data, aes(x = age65_share)
+  ) +
+  geom_histogram(
+    bins = 20,
+    colour = "white",
+    fill = "darkslategray4"
+  ) +
+  labs(
+    title = "Distribution of Population Aged 65 and Over",
+    x = "Population aged 65+ (%)",
+    y = "Number of census subdivisions",
+    caption = paste(
+      "Note: Percentage of each subdivision's total population",
+      "aged 65 or over; each subdivision has equal weight.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# 4B. Distribution of median household after-tax income
+
+plot_med_household_income_hist <- ggplot(
+  analysis_data, aes(x = income_10k)
+  ) +
+  geom_histogram(
+    bins = 20,
+    colour = "white",
+    fill = "darkslategray4"
+  ) +
+  labs(
+    title = "Distribution of Median Household After-Tax Income",
+    subtitle = "2020 household income, by census subdivision",
+    x = "Median after-tax household income ($10,000s)",
+    y = "Number of census subdivisions",
+    caption = paste(
+      "Note: Median after-tax income of all households,",
+      "not specifically senior households; 2020 income.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# 4C. Distribution of population density
+
+plot_pop_density_hist <- ggplot(
+  analysis_data, aes(x = density)
+  ) +
+  geom_histogram(
+    bins = 25,
+    colour = "white",
+    fill = "darkslategray4"
+  ) +
+  labs(
+    title = "Distribution of Population Density",
+    x = "Population density (persons per square kilometre)",
+    y = "Number of census subdivisions",
+    caption = paste(
+      "Note: Population per square kilometre;",
+      "each census subdivision has equal weight.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# 4D. Distribution of transformed population density
+# log_density = ln(1 + density)
+
+plot_pop_density_log_hist <- ggplot(
+  analysis_data, aes(x = log_density)
+  ) +
+  geom_histogram(
+    bins = 20,
+    colour = "white",
+    fill = "darkslategray4"
+  ) +
+  labs(
+    title = "Distribution of Transformed Population Density",
+    subtitle = "Natural logarithm of 1 + population density",
+    x = "log(1 + density)",
+    y = "Number of census subdivisions",
+    caption = paste(
+      "Note: Density transformed using the natural logarithm",
+      "of 1 + persons per square kilometre.",
+      "\n",
+      eda_source)
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+# ---------------------------------------------------------------------------
+# 5. Clarington's observed characteristics
+# ---------------------------------------------------------------------------
+
+clarington_eda <- analysis_data |>
+  filter(
+    dguid == "2021A00053518017"
+  ) |>
+  select(
+    geo,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share,
+    age65_share,
+    median_aftertax_income,
+    density
+  )
+
+print(clarington_eda,
+  width = Inf)
+
+# ---------------------------------------------------------------------------
+# 6. Exporting distribution plots & descriptive table
+# ---------------------------------------------------------------------------
+
+# Creating a subfolder for EDA exports.
+dir.create(
+  file.path("outputs", "eda"),
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# 6A. plot_senior_renter_hist
+
+plot_senior_renter_hist
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "01_senior_renter_share_histogram.png"
+  ),
+  plot = plot_senior_renter_hist,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6B. plot_senior_renter_box
+
+plot_senior_renter_box
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "02_senior_renter_share_boxplot.png"
+  ),
+  plot = plot_senior_renter_box,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6C. plot_65_plus_hist
+
+plot_65_plus_hist
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "03_65_plus_population_histogram.png"
+  ),
+  plot = plot_65_plus_hist,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6D. plot_med_household_income_hist
+
+plot_med_household_income_hist
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "04_median_household_income_histogram.png"
+  ),
+  plot = plot_med_household_income_hist,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6E. plot_pop_density_hist
+
+plot_pop_density_hist
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "05_population_density_histogram.png"
+  ),
+  plot = plot_pop_density_hist,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6F. plot_pop_density_log_hist
+
+plot_pop_density_log_hist
+
+ggsave(
+  filename = file.path(
+    "outputs",
+    "eda",
+    "06_transformed_log_population_density_histogram.png"
+  ),
+  plot = plot_pop_density_log_hist,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 6G. Descriptive table
+write_csv(
+  descriptive_summary,
+  file.path(
+    "outputs",
+    "eda",
+    "descriptive_summary.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 7. Senior-maintainer renter share versus population aged 65+
+# ---------------------------------------------------------------------------
+
+# Checking whether exactly one Clarington observation is available.
+sum(analysis_data$dguid == "2021A00053518017",
+    na.rm = TRUE)
+
+plot_renter_vs_age <- ggplot(
+  analysis_data, aes(
+    x = age65_share,
+    y = senior_renter_share)
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7,
+    size = 2
+  ) +
+  
+  # Unadjusted simple linear regression line.
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE,
+    colour = "darkorange3"
+  ) +
+  
+  # Highlight Clarington.
+  geom_point(
+    data = analysis_data |>
+      filter(dguid == "2021A00053518017"),
+    colour = "indianred",
+    size = 4
+  ) +
+  labs(
+    title = "Senior-Maintainer Renter Share and Population Age",
+    subtitle = "Ontario census subdivisions, 2021",
+    x = "Population aged 65+ (%)",
+    y = "Senior-maintainer renter households (%)",
+    caption = paste(
+      "Note: Each point represents one census subdivision;",
+      "Clarington is highlighted in red.",
+      "\nThe line shows the unadjusted linear relationship;",
+      "the shaded band is a 95% confidence band for the mean.",
+      "\n",
+      eda_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_renter_vs_age
+
+# ---------------------------------------------------------------------------
+# 8. Senior-maintainer renter share versus median household income
+# ---------------------------------------------------------------------------
+
+plot_renter_vs_income <- ggplot(
+  analysis_data, aes(
+    x = income_10k,
+    y = senior_renter_share)
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE,
+    colour = "darkorange3"
+  ) +
+  geom_point(
+    data = analysis_data |>
+      filter(dguid == "2021A00053518017"),
+    colour = "indianred",
+    size = 4
+  ) +
+  labs(
+    title = "Senior-Maintainer Renter Share and Household Income",
+    subtitle = "Ontario census subdivisions, 2021",
+    x = "Median after-tax household income, 2020 ($10,000s)",
+    y = "Senior-maintainer renter households (%)",
+    caption = paste(
+      "Note: Income describes all households, not only seniors;",
+      "Clarington is highlighted in red.",
+      "\nThe line is unadjusted; the shaded band is a",
+      "95% confidence band for the mean.",
+      "\n",
+      eda_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_renter_vs_income
+
+# ---------------------------------------------------------------------------
+# 9. Senior-maintainer renter share versus transformed density
+# ---------------------------------------------------------------------------
+
+plot_renter_vs_density <- ggplot(
+  analysis_data, aes(
+    x = log_density,
+    y = senior_renter_share
+  )
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE,
+    colour = "darkorange3"
+  ) +
+  geom_point(
+    data = analysis_data |>
+      filter(dguid == "2021A00053518017"),
+    colour = "indianred",
+    size = 4
+  ) +
+  labs(
+    title = "Senior-Maintainer Renter Share and Population Density",
+    subtitle = "Ontario census subdivisions, 2021",
+    x = "log(1 + population density)",
+    y = "Senior-maintainer renter households (%)",
+    caption = paste(
+      "Note: Density is persons per square kilometre;",
+      "Clarington is highlighted in red.",
+      "\nThe line is unadjusted; the shaded band is a",
+      "95% confidence band for the mean.",
+      "\n",
+      eda_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_renter_vs_density
+
+# ---------------------------------------------------------------------------
+# 10. Predictor correlation matrix
+# ---------------------------------------------------------------------------
+
+predictor_data <- analysis_data |>
+  select(
+    age65_share,
+    income_10k,
+    log_density
+  )
+
+# Confirming that all selected predictor values are present.
+colSums(is.na(predictor_data))
+
+# Pearson correlation matrix.
+predictor_correlations <- cor(
+  predictor_data,
+  method = "pearson",
+  use = "complete.obs"
+)
+
+round(predictor_correlations, 3)
+
+# ---------------------------------------------------------------------------
+# 11. Exporting bivariate EDA
+# ---------------------------------------------------------------------------
+
+ggsave(
+  filename = file.path(
+    "outputs", "eda",
+    "07_senior_renter_share_vs_age65.png"
+  ),
+  plot = plot_renter_vs_age,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+ggsave(
+  filename = file.path(
+    "outputs", "eda",
+    "08_senior_renter_share_vs_income.png"
+  ),
+  plot = plot_renter_vs_income,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+ggsave(
+  filename = file.path(
+    "outputs", "eda",
+    "09_senior_renter_share_vs_log_density.png"
+  ),
+  plot = plot_renter_vs_density,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# Preserving row names as an explicit column before writing the matrix.
+predictor_correlation_table <- data.frame(
+  predictor = rownames(predictor_correlations),
+  predictor_correlations,
+  row.names = NULL,
+  check.names = FALSE
+)
+
+write_csv(
+  predictor_correlation_table,
+  file.path(
+    "outputs", "eda",
+    "predictor_correlation_matrix.csv"))
+```
+
+## 3. Regression Analysis
+
+```{r regression-analysis}
+
+# Initial regression models:
+## Model 1: senior renter share ~ age share.
+## Model 2: senior renter share ~ age share + income.
+## Model 3: senior renter share ~ age share + income + log density.
+
+# ---------------------------------------------------------------------------
+# 1. Importing the analysis dataset and defining the common model sample
+# ---------------------------------------------------------------------------
+
+analysis_data <- read_csv(
+  file.path(
+    "processed_data",
+    "ontario_senior_tenure_analysis_initial.csv"
+  ),
+  col_types = cols(data_quality_flag = col_character()
+                   ),
+  show_col_types = FALSE
+)
+
+model_variables <- c(
+  "senior_renter_share",
+  "age65_share",
+  "income_10k",
+  "log_density"
+)
+
+# Checking that the variables are available.
+stopifnot(all(model_variables %in% names(analysis_data)))
+
+# Defining one common sample for all three models.
+model_data <- analysis_data |>
+  filter(if_all(all_of(model_variables), ~ !is.na(.x)))
+
+# Inspecting sample size, missing-values, and duplicate geography identifiers.
+nrow(model_data)
+
+colSums(is.na(model_data[model_variables]))
+
+sum(duplicated(model_data$dguid))
+
+# Number of observations excluded because of missing model variables.
+nrow(analysis_data) - nrow(model_data)
+
+# ---------------------------------------------------------------------------
+# 2. Fitting the initial regression models
+# ---------------------------------------------------------------------------
+
+# Model 1: age alone.
+model_1 <- lm(senior_renter_share ~ age65_share,
+              data = model_data)
+
+# Model 2: age and income.
+model_2 <- lm(senior_renter_share ~ age65_share + income_10k,
+              data = model_data)
+
+# Model 3: age, income, and population density.
+model_3 <- lm(senior_renter_share ~ age65_share + income_10k + log_density,
+              data = model_data)
+
+# Confirming that each model used the same number of observations.
+c(
+  model_1 = nobs(model_1),
+  model_2 = nobs(model_2),
+  model_3 = nobs(model_3)
+)
+
+# ---------------------------------------------------------------------------
+# 3. Inspecting regression results and confidence intervals
+# ---------------------------------------------------------------------------
+
+summary(model_1)
+summary(model_2)
+summary(model_3)
+
+# 95% confidence intervals for coefficients.
+confint(model_1)
+confint(model_2)
+confint(model_3)
+
+# ---------------------------------------------------------------------------
+# 4. Residual diagnostics: Model 3
+# ---------------------------------------------------------------------------
+
+# Creating a dedicated regression outputs folder.
+regression_output_dir <- file.path(
+  "outputs",
+  "regression"
+)
+
+dir.create(
+  regression_output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Opening the PNG device for model_3
+png(filename = file.path(
+  regression_output_dir, "model_3_standard_diagnostics.png"),
+  width = 10,
+  height = 8,
+  units = "in",
+  res = 600)
+
+# Saving the current graphics settings for this device.
+old_par <- par(no.readonly = TRUE)
+par(mfrow = c(2, 2))
+
+# Display R's four standard regression diagnostic plots.
+plot(model_3)
+
+# Restoring the previous graphics settings.
+par(old_par)
+dev.off()
+
+# ---------------------------------------------------------------------------
+# 5. Influence, leverage, and fitted-value checks
+# ---------------------------------------------------------------------------
+
+# Number of observations and estimated coefficients, including intercept.
+n_model <- nobs(model_3)
+p_model <- length(coef(model_3))
+
+# Selected screening guidelines.
+leverage_screen <- 2 * p_model / n_model
+cooks_screen <- 4 / n_model
+
+# Creating a diagnostic table corresponding to the rows used by Model 3.
+diagnostic_table <- model_data |>
+  mutate(
+    fitted_share = fitted(model_3),
+    residual = residuals(model_3),
+    std_residual = rstandard(model_3),
+    leverage = hatvalues(model_3),
+    cooks_distance = cooks.distance(model_3),
+    high_leverage = leverage > leverage_screen,
+    high_cooks = cooks_distance > cooks_screen,
+    outside_range = fitted_share < 0 | fitted_share > 100
+  )
+
+# Inspecting the screening guidelines.
+leverage_screen
+cooks_screen
+
+# Municipalities with the largest Cook's distances.
+diagnostic_table |>
+  arrange(desc(cooks_distance)) |>
+  select(
+    geo,
+    dguid,
+    senior_renter_share,
+    fitted_share,
+    residual,
+    std_residual,
+    leverage,
+    cooks_distance,
+    data_quality_flag
+  ) |>
+  head(10) |>
+  print(width = Inf)
+
+# Municipalities with fitted shares outside the possible range.
+diagnostic_table |>
+  filter(outside_range) |>
+  select(
+    geo,
+    dguid,
+    senior_renter_share,
+    fitted_share,
+    residual,
+    leverage,
+    cooks_distance
+  ) |>
+  print(width = Inf)
+
+# Number of observations above each screening guideline.
+diagnostic_table |>
+  summarise(
+    high_leverage_count = sum(high_leverage),
+    high_cooks_count = sum(high_cooks),
+    outside_range_count = sum(outside_range)
+  )
+
+# ---------------------------------------------------------------------------
+# 6. Multicollinearity: variance inflation factors
+# ---------------------------------------------------------------------------
+
+# For each predictor, I'll regress is onto the other two predictors.
+
+# age65_share in terms of the other two.
+age_aux <- lm(age65_share ~ income_10k + log_density,
+              data = model_data)
+
+# income_10k in terms of the other two.
+income_aux <- lm(income_10k ~ age65_share + log_density,
+                 data = model_data)
+
+# log_density in terms of the other two.
+density_aux <- lm(log_density ~ age65_share + income_10k,
+                  data = model_data)
+
+# VIF = 1 / (1 - R-squared from the auxiliary regression).
+vif_results <- data.frame(
+  predictor = c("age65_share", "income_10k", "log_density"),
+  vif = c(
+    1 / (1 - summary(age_aux)$r.squared),
+    1 / (1 - summary(income_aux)$r.squared),
+    1 / (1 - summary(density_aux)$r.squared)
+  )
+)
+
+print(vif_results)
+
+# ---------------------------------------------------------------------------
+# 7. Sensitivity checks
+# ---------------------------------------------------------------------------
+
+# 7A. Checking how many observations fall in each quality-flag category.
+table(model_data$data_quality_flag, useNA = "ifany")
+
+# Retaining observations with an explicitly recorded zero quality flag.
+no_flag_data <- model_data |>
+  filter(!is.na(data_quality_flag), data_quality_flag == "00000")
+
+# Refitting the same specification on the restricted sample.
+model_3_no_flags <- lm(
+  senior_renter_share ~ age65_share + income_10k + log_density,
+  data = no_flag_data)
+
+# 7B. Identifying the three observations with the largest Cook's distances.
+top_3_influential <- diagnostic_table |>
+  arrange(desc(cooks_distance)) |>
+  slice_head(n = 3)
+
+top_3_influential |>
+  select(geo, dguid, cooks_distance) |>
+  print(width = Inf)
+
+# Excluding these three municipalities for a sensitivity comparison.
+no_top3_data <- model_data |>
+  filter(!dguid %in% top_3_influential$dguid)
+
+model_3_no_top3 <- lm(
+  senior_renter_share ~ age65_share + income_10k + log_density,
+  data = no_top3_data)
+
+# 7C. Comparing coefficients and sample sizes.
+sensitivity_comparison <- data.frame(
+  term = names(coef(model_3)),
+  full_sample = unname(coef(model_3)),
+  no_quality_flags = unname(coef(model_3_no_flags)),
+  no_top_3_cooks = unname(coef(model_3_no_top3))
+)
+
+print(sensitivity_comparison, row.names = FALSE)
+
+c(full_sample = nobs(model_3),
+  no_quality_flags = nobs(model_3_no_flags),
+  no_top_3_cooks = nobs(model_3_no_top3))
+
+# Comparing full summaries and confidence intervals if coefficients change.
+summary(model_3_no_flags)
+confint(model_3_no_flags)
+
+summary(model_3_no_top3)
+confint(model_3_no_top3)
+
+# ---------------------------------------------------------------------------
+# 8. Out-of-sample performance: 10-fold cross-validation
+# ---------------------------------------------------------------------------
+
+# Fixing the random assignment so results may be easily reproduced.
+set.seed(4370)
+
+n <- nrow(model_data)
+k <- 10
+
+# Randomly assigning observations to approximately equal-sized folds.
+fold_id <- sample(rep(1:k, length.out = n))
+
+# Storing held-out predictions.
+cv_predictions <- data.frame(
+  geo = model_data$geo,
+  dguid = model_data$dguid,
+  observed = model_data$senior_renter_share,
+  fold = fold_id,
+  baseline = NA_real_,
+  model_1 = NA_real_,
+  model_2 = NA_real_,
+  model_3 = NA_real_
+)
+
+for(i in 1:k) {
+  
+  # Hold out one fold; fit on the remaining nine.
+  training_data <- model_data[fold_id != i, ]
+  test_data <- model_data[fold_id == i, ]
+  
+  cv_model_1 <- lm(
+    senior_renter_share ~ age65_share,
+    data = training_data
+  )
+  
+  cv_model_2 <- lm(
+    senior_renter_share ~ age65_share + income_10k,
+    data = training_data
+  )
+  
+  cv_model_3 <- lm(
+    senior_renter_share ~ age65_share + income_10k + log_density,
+    data = training_data
+  )
+  
+  # The baseline uses only the training data for that fold.
+  cv_predictions$baseline[fold_id == i] <-
+    mean(training_data$senior_renter_share)
+  
+  cv_predictions$model_1[fold_id == i] <-
+    predict(cv_model_1, newdata = test_data)
+  
+  cv_predictions$model_2[fold_id == i] <-
+    predict(cv_model_2, newdata = test_data)
+  
+  cv_predictions$model_3[fold_id == i] <-
+    predict(cv_model_3, newdata = test_data)
+}
+
+# Verifying that every observation received a held-out prediction.
+colSums(is.na(cv_predictions))
+
+# Calculating error measures across all held-out predictions.
+cv_metrics <- function(observed, predicted) {
+  data.frame(
+    RMSE = sqrt(mean((observed - predicted)^2)),
+    MAE = mean(abs(observed - predicted)),
+    outside_0_100 = sum(predicted < 0 | predicted > 100)
+  )
+}
+
+cv_results <- bind_rows(
+  baseline = cv_metrics(cv_predictions$observed, cv_predictions$baseline),
+  model_1 = cv_metrics(cv_predictions$observed, cv_predictions$model_1),
+  model_2 = cv_metrics(cv_predictions$observed, cv_predictions$model_2),
+  model_3 = cv_metrics(cv_predictions$observed, cv_predictions$model_3),
+  .id = "model"
+)
+
+print(cv_results)
+
+# ---------------------------------------------------------------------------
+# 9. Conventional and heteroskedasticity-robust inference
+# ---------------------------------------------------------------------------
+
+# Conventional coefficient results.
+conventional_results <- summary(model_3)$coefficients
+
+# HC3 heteroskedasticity-robust covariance matrix.
+model_3_hc3_vcov <- vcovHC(model_3, type = "HC3")
+
+# Using the model's residual degrees of freedom for both comparisons.
+model_3_hc3_test <- coeftest(
+  model_3,
+  vcov. = model_3_hc3_vcov,
+  df = df.residual(model_3)
+)
+
+# Comparing the estimates, standard errors, and p-values.
+inference_comparison <- data.frame(
+  term = rownames(conventional_results),
+  estimate = conventional_results[, "Estimate"],
+  conventional_se = conventional_results[, "Std. Error"],
+  conventional_p = conventional_results[, "Pr(>|t|)"],
+  hc3_se = model_3_hc3_test[, "Std. Error"],
+  hc3_p = model_3_hc3_test[, "Pr(>|t|)"],
+  row.names = NULL
+)
+
+print(inference_comparison, row.names = FALSE)
+
+# Calculating 95% HC3 confidence intervals using the same t reference.
+
+critical_value <- qt(0.975, df = df.residual(model_3))
+
+hc3_intervals <- data.frame(
+  term = names(coef(model_3)),
+  estimate = unname(coef(model_3)),
+  hc3_se = unname(model_3_hc3_test[, "Std. Error"]),
+  lower_95 = unname(
+    coef(model_3) -
+      critical_value * model_3_hc3_test[, "Std. Error"]
+    ),
+  upper_95 = unname(
+    coef(model_3) +
+      critical_value * model_3_hc3_test[, "Std. Error"]
+  ),
+  hc3_p = unname(model_3_hc3_test[, "Pr(>|t|)"])
+)
+
+print(hc3_intervals, row.names = FALSE)
+
+# ---------------------------------------------------------------------------
+# 10. Inspecting unusual municipalities and Clarington
+# ---------------------------------------------------------------------------
+
+# Selecting the top three Cook's-distance observations.
+top_3_ids <- top_3_influential$dguid
+
+# Selecting observations with impossible in-sample fitted shares.
+outside_range_ids <- diagnostic_table |>
+  filter(outside_range) |>
+  pull(dguid)
+
+# Clarington's 2021 census geographic identifier.
+clarington_id <- "2021A00053518017"
+
+# Combine identifiers without duplicates.
+review_ids <- unique(c(
+  top_3_ids,
+  outside_range_ids,
+  clarington_id))
+
+municipality_review <- diagnostic_table |>
+  filter(dguid %in% review_ids) |>
+  mutate(
+    review_reason = case_when(
+      dguid == clarington_id ~ "Market of interest",
+      dguid %in% top_3_ids & outside_range ~
+        "Top 3 Cook's distance; fitted share outside range",
+      dguid %in% top_3_ids ~ "Top 3 Cook's distance",
+      outside_range ~ "Fitted share outside range",
+      TRUE ~ "Other"
+    )
+  ) |>
+  select(
+    geo,
+    dguid,
+    review_reason,
+    population_2021,
+    senior_households,
+    senior_renter_households,
+    senior_renter_share,
+    age65_share,
+    median_aftertax_income,
+    density,
+    fitted_share,
+    residual,
+    std_residual,
+    leverage,
+    cooks_distance,
+    data_quality_flag,
+    tnr_sf,
+    tnr_lf
+  ) |>
+  arrange(desc(cooks_distance))
+
+print(
+  municipality_review,
+  n = Inf,
+  width = Inf)
+
+# ---------------------------------------------------------------------------
+# 11. Exporting regression results and diagnostics
+# ---------------------------------------------------------------------------
+
+# 11A. Creating the model tables.
+
+# Model fit summary: all models use the same observations.
+model_fit_table <- data.frame(
+  model = c("Model 1", "Model 2", "Model 3"),
+  n = c(nobs(model_1), nobs(model_2), nobs(model_3)),
+  r_squared = c(
+    summary(model_1)$r.squared,
+    summary(model_2)$r.squared,
+    summary(model_3)$r.squared
+  ),
+  adjusted_r_squared = c(
+    summary(model_1)$adj.r.squared,
+    summary(model_2)$adj.r.squared,
+    summary(model_3)$adj.r.squared
+  ),
+  residual_standard_error = c(
+    summary(model_1)$sigma,
+    summary(model_2)$sigma,
+    summary(model_3)$sigma
+  )
+)
+
+print(model_fit_table)
+
+# Helper function: extracting conventional results for one model.
+extract_coefficients <- function(model, model_name) {
+  model_summary <- summary(model)$coefficients
+  model_ci <- confint(model)
+  data.frame(
+    model = model_name,
+    term = rownames(model_summary),
+    estimate = model_summary[, "Estimate"],
+    std_error = model_summary[, "Std. Error"],
+    t_statistic = model_summary[, "t value"],
+    p_value = model_summary[, "Pr(>|t|)"],
+    lower_95 = model_ci[, 1],
+    upper_95 = model_ci[, 2],
+    row.names = NULL
+  )
+}
+
+model_coefficients <- bind_rows(
+  extract_coefficients(model_1, "Model 1"),
+  extract_coefficients(model_2, "Model 2"),
+  extract_coefficients(model_3, "Model 3")
+)
+
+print(model_coefficients, row.names = FALSE)
+
+# 11B. Exporting the tables.
+
+# Conventional coefficients for all three models.
+write_csv(
+  model_coefficients,
+  file.path(regression_output_dir, "model_coefficients_conventional.csv")
+)
+
+# Model 3: conventional versus HC3 inference.
+write_csv(
+  inference_comparison,
+  file.path(regression_output_dir, "model_3_inference_comparison.csv")
+)
+
+# Model 3: HC3 confidence intervals.
+write_csv(
+  hc3_intervals,
+  file.path(regression_output_dir, "model_3_hc3_intervals.csv")
+)
+
+# In-sample model fit.
+write_csv(
+  model_fit_table,
+  file.path(regression_output_dir, "model_fit_summary.csv")
+)
+
+# Cross-validation results.
+write_csv(
+  cv_results,
+  file.path(regression_output_dir, "cross_validation_results.csv")
+)
+
+# Predictor multicollinearity.
+write_csv(
+  vif_results,
+  file.path(regression_output_dir, "vif_results.csv")
+)
+
+# Coefficient sensitivity.
+write_csv(
+  sensitivity_comparison,
+  file.path(regression_output_dir, "sensitivity_comparison.csv")
+)
+
+# Municipality-level review and diagnostics.
+write_csv(
+  municipality_review,
+  file.path(regression_output_dir, "municipality_review.csv")
+)
+
+write_csv(
+  diagnostic_table,
+  file.path(regression_output_dir, "model_3_diagnostics_all.csv")
+)
+
+# Held-out predictions make the cross-validation results auditable.
+write_csv(
+  cv_predictions,
+  file.path(regression_output_dir, "cross_validation_predictions.csv")
+)
+
+# 11C. Exporting the figures
+
+# Shared source and note for regression figures.
+regression_source <- paste(
+  "Source: Statistics Canada, 2021 Census of Population,",
+  "Table 98-10-0232-01 and Census Profile 98-401-X2021021;",
+  "author's calculations."
+)
+
+# Figure 1: observed versus in-sample fitted renter shares.
+plot_observed_fitted <- ggplot(
+  diagnostic_table, aes(x = fitted_share, y = senior_renter_share)
+  ) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    colour = "darkorange3",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7,
+    size = 2
+  ) +
+  geom_point(
+    data = diagnostic_table |>
+      filter(dguid == clarington_id),
+    colour = "indianred",
+    size = 3.5
+  ) +
+  labs(
+    title = "Observed and Fitted Senior-Maintainer Renter Shares",
+    subtitle = "Model 3: Ontario census subdivisions, 2021",
+    x = "In-sample fitted renter share (%)",
+    y = "Observed renter share (%)",
+    caption = paste(
+      "Note: Each point is one census subdivision; Clarington is red.",
+      "\nThe diagonal represents an exact fit. Values are in-sample;",
+      "some fitted shares are below zero.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_observed_fitted
+
+ggsave(
+  filename = file.path(
+    regression_output_dir,
+    "01_model_3_observed_vs_fitted.png"
+  ),
+  plot = plot_observed_fitted,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# Figure 2: residuals versus in-sample fitted values.
+plot_residuals_fitted <- ggplot(
+  diagnostic_table, aes(x = fitted_share, y = residual)
+  ) +
+  geom_hline(
+    yintercept = 0,
+    colour = "darkorange3",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    colour = "indianred",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Model 3 Residuals",
+    subtitle = "Ontario census subdivisions, 2021",
+    x = "In-sample fitted renter share (%)",
+    y = "Residual: observed minus fitted (percentage points)",
+    caption = paste(
+      "Note: Each point is one census subdivision.",
+      "The red curve is a smoothed diagnostic guide.",
+      "\nResiduals above zero indicate observed shares",
+      "greater than fitted shares.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_residuals_fitted
+
+ggsave(
+  filename = file.path(
+    regression_output_dir,
+    "02_model_3_residuals_vs_fitted.png"
+  ),
+  plot = plot_residuals_fitted,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# ---------------------------------------------------------------------------
+# 12. Functional-form checks
+# ---------------------------------------------------------------------------
+
+# Residuals against each predictor.
+plot_residuals_age <- ggplot(
+  diagnostic_table, aes(x = age65_share, y = residual)
+  ) +
+  geom_hline(yintercept = 0, colour = "darkorange3") +
+  geom_point(colour = "darkslategray4", alpha = 0.7) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    colour = "indianred"
+  ) +
+  labs(
+    title = "Residuals vs. Population Aged 65+",
+    x = "Population aged 65+ (%)",
+    y = "Residual (percentage points)",
+    caption = paste(
+      "Note: Each point represents one Ontario census subdivision.",
+      "The red curve is a smoothed diagnostic guide.",
+      "\nResiduals are observed minus fitted renter shares,",
+      "measured in percentage points.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+plot_residuals_income <- ggplot(
+  diagnostic_table, aes(x = income_10k, y = residual)
+  ) +
+  geom_hline(yintercept = 0, colour = "darkorange3") +
+  geom_point(colour = "darkslategray4", alpha = 0.7) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    colour = "indianred"
+  ) +
+  labs(
+    title = "Residuals vs. Median Household Income",
+    x = "Median after-tax household income ($10,000s)",
+    y = "Residual (percentage points)",
+    caption = paste(
+      "Note: Each point represents one Ontario census subdivision.",
+      "The red curve is a smoothed diagnostic guide.",
+      "\nResiduals are observed minus fitted renter shares,",
+      "measured in percentage points.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+plot_residuals_density <- ggplot(
+  diagnostic_table, aes(x = log_density, y = residual)
+  ) +
+  geom_hline(yintercept = 0, colour = "darkorange3") +
+  geom_point(colour = "darkslategray4", alpha = 0.7) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    colour = "indianred"
+  ) +
+  labs(
+    title = "Residuals vs. Log Population Density",
+    x = "ln(1 + population density)",
+    y = "Residual (percentage points)",
+    caption = paste(
+      "Note: Each point represents one Ontario census subdivision.",
+      "The red curve is a smoothed diagnostic guide.",
+      "\nResiduals are observed minus fitted renter shares,",
+      "measured in percentage points.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 8))
+
+plot_residuals_age
+plot_residuals_income
+plot_residuals_density
+
+# Saving the plots.
+ggsave(
+  file.path(regression_output_dir, "03_residuals_vs_age.png"),
+  plot_residuals_age,
+  width = 9, height = 6, units = "in", dpi = 600
+)
+
+ggsave(
+  file.path(regression_output_dir, "04_residuals_vs_income.png"),
+  plot_residuals_income,
+  width = 9, height = 6, units = "in", dpi = 600
+)
+
+ggsave(
+  file.path(regression_output_dir, "05_residuals_vs_log_density.png"),
+  plot_residuals_density,
+  width = 9, height = 6, units = "in", dpi = 600
+)
+
+# ---------------------------------------------------------------------------
+# 13. Fractional logit sensitivity model
+# ---------------------------------------------------------------------------
+
+# Converting the percentage outcome to a fraction.
+fractional_data <- model_data |>
+  mutate(renter_fraction = senior_renter_share / 100)
+
+# Verifying that every outcome is within the valid range.
+stopifnot(all(fractional_data$renter_fraction >= 0),
+          all(fractional_data$renter_fraction <= 1))
+
+# Fitting the fractional-response model.
+fractional_model <- glm(
+  renter_fraction ~ age65_share + income_10k + log_density,
+  data = fractional_data,
+  family = quasibinomial(link = "logit")
+)
+
+# Stop if the full-sample fractional model did not converge.
+if(!isTRUE(fractional_model$converged)) {
+  stop("The full-sample fractional model did not converge.")
+}
+
+cat(
+  "Full-sample fractional model converged in",
+  fractional_model$iter,
+  "iterations.\n"
+)
+
+summary(fractional_model)
+
+# HC3 robust covariance matrix for the fractional model.
+fractional_hc3_vcov <- sandwich::vcovHC(
+  fractional_model,
+  type = "HC3"
+)
+
+fractional_hc3_results <- lmtest::coeftest(
+  fractional_model,
+  vcov. = fractional_hc3_vcov,
+  df = Inf
+)
+
+fractional_hc3_results
+
+# Comparing fitted shares.
+# Attached fitted shares in percentage units.
+fractional_comparison <- model_data |>
+  mutate(ols_fitted = fitted(model_3),
+         fractional_fitted = 100 * predict(
+           fractional_model,
+           type = "response"
+         ),
+         fitted_difference = fractional_fitted - ols_fitted)
+
+# Checking key municipalities. 
+fractional_comparison |>
+  filter(geo %in% c("Clarington", "Mono", "Puslinch")) |>
+  select(
+    geo,
+    senior_renter_share,
+    ols_fitted,
+    fractional_fitted,
+    fitted_difference
+  ) |>
+  print(width = Inf)
+
+# Checking the range of fractional fitted shares.
+range(fractional_comparison$fractional_fitted)
+
+# Comparing held-out predictions using the existing folds.
+# Matching the existing fold assignments to the model data.
+fractional_cv_data <- model_data |>
+  left_join(
+    cv_predictions |>
+      select(dguid, fold),
+    by = "dguid"
+  )
+
+# Confirming that the join preserved one observation per municipality.
+stopifnot(
+  nrow(fractional_cv_data) == nrow(model_data),
+  !anyDuplicated(fractional_cv_data$dguid),
+  !anyNA(fractional_cv_data$fold)
+)
+
+fractional_cv_data <- fractional_cv_data |>
+  mutate(
+    renter_fraction = senior_renter_share / 100,
+    fractional_prediction = NA_real_
+  )
+
+# Refit using the same ten training/test splits.
+for(i in sort(unique(fractional_cv_data$fold))) {
+  
+  train_data <- fractional_cv_data |>
+    filter(fold != i)
+  
+  test_data <- fractional_cv_data |>
+    filter(fold == i)
+  
+  fold_model <- glm(
+    renter_fraction ~ age65_share + income_10k + log_density,
+    data = train_data,
+    family = quasibinomial(link = "logit")
+  )
+  
+  # Stop before using predictions if this fold did not converge.
+  if(!isTRUE(fold_model$converged)) {
+    stop(paste("Fractional model did not converge for fold",
+               i))
+  }
+  
+  fractional_cv_data$fractional_prediction[
+    fractional_cv_data$fold == i
+  ] <- 100 * predict(
+    fold_model,
+    newdata = test_data,
+    type = "response"
+  )
+}
+
+# Summarize held-out errors.
+fractional_cv_results <- data.frame(
+  model = "fractional_logit",
+  RMSE = sqrt(mean(
+    (fractional_cv_data$senior_renter_share -
+       fractional_cv_data$fractional_prediction)^2
+  )),
+  MAE = mean(abs(
+    fractional_cv_data$senior_renter_share -
+      fractional_cv_data$fractional_prediction
+  )),
+  outside_0_100 = sum(
+    fractional_cv_data$fractional_prediction < 0 |
+      fractional_cv_data$fractional_prediction > 100
+  )
+)
+
+# Comparing to the previously calculated OLS results.
+bind_rows(
+  cv_results |>
+    filter(model %in% c("baseline", "model_3")),
+  fractional_cv_results
+)
+
+# Saving the results.
+write_csv(
+  fractional_comparison,
+  file.path(regression_output_dir, "fractional_fitted_comparison.csv")
+)
+
+write_csv(
+  fractional_cv_data |>
+    select(
+      geo, dguid, fold,
+      senior_renter_share,
+      fractional_prediction
+    ),
+  file.path(regression_output_dir, "fractional_cv_predictions.csv")
+)
+
+write_csv(
+  fractional_cv_results,
+  file.path(regression_output_dir, "fractional_cv_results.csv")
+)
+
+# Creating a table of fractional-logit HC3 results.
+# Coefficients and intervals are on the log-odds scale.
+fractional_hc3_table <- data.frame(
+  term = rownames(fractional_hc3_results),
+  
+  estimate = fractional_hc3_results[, "Estimate"],
+  hc3_se = fractional_hc3_results[, "Std. Error"],
+  z_statistic = fractional_hc3_results[, "z value"],
+  p_value = fractional_hc3_results[, "Pr(>|z|)"],
+  
+  lower_95 = fractional_hc3_results[, "Estimate"] -
+    qnorm(0.975) * fractional_hc3_results[, "Std. Error"],
+  
+  upper_95 = fractional_hc3_results[, "Estimate"] +
+    qnorm(0.975) * fractional_hc3_results[, "Std. Error"],
+  
+  row.names = NULL
+)
+
+print(fractional_hc3_table, row.names = FALSE)
+
+write_csv(
+  fractional_hc3_table,
+  file.path(
+    regression_output_dir,
+    "fractional_hc3_coefficients.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 14. Geographic-dependence preparation
+# ---------------------------------------------------------------------------
+
+model_data |>
+  select(dguid, geo, geo_name) |>
+  head(15) |>
+  print(width = Inf)
+
+# Confirming that each subdivision identifier is unique.
+sum(duplicated(model_data$dguid))
+
+# Paused the geographic inference here until regional mapping is verified.
+# The intended check is to join it by dguid, summarize residuals by region,
+# and assess whether a clustered-standard-error comparison is defensible.
+
+# Verified StatsCan specification regarding the structure of a seven-digit
+# subdivision code, consisting of:
+## 1. Two-digit province/territory code;
+## 2. Two-digit census division code;
+## 3. Three-digit subdivision code.
+# Therefore, the first four digits of the seven-digit CSD code identify the
+# census division. 
+# For Claringon:
+## DGUID: 2021A00053518017
+## CSD code: 3518017
+## Census division: 3518
+# This provides a sensible way to derive the division code without relying on
+# municipality names. For named divisions and a full audit, I can compare those
+# derived codes against the 2021 StatsCan geographic attribute file or 
+# GeoSuite/SGC 2021 crosswalk, matching the seven-digit CSD code and four-digit
+# CD code.
+# Further methodological details will be recorded in research notes and/or the
+# finalized report.
+
+# 14A. Deriving candidate CSD and census-division codes.
+
+# Verifying the expected 2021 Ontario CSD DGUID format.
+stopifnot(
+  all(grepl("^2021A000535[0-9]{5}$", model_data$dguid))
+)
+
+geo_check <- diagnostic_table |>
+  mutate(
+    csd_uid = substr(dguid, nchar(dguid) - 6, nchar(dguid)),
+    cd_uid = substr(csd_uid, 1, 4)
+  )
+
+# Checking Clarington.
+geo_check |>
+  filter(geo == "Clarington") |>
+  select(geo, dguid, csd_uid, cd_uid)
+
+# Inspecting the number and sizes of proposed divisions.
+geo_check |>
+  count(cd_uid, name = "n_subdivisions") |>
+  arrange(n_subdivisions) |>
+  print(n = Inf)
+
+# 14B. Verifying the codes against the 2021 geographic crosswalk.
+
+# The Geographic Attribute File is at dessemination-block level.
+# Selecting only the fields needed to construct the crosswalk.
+
+geographic_attribute_path <- file.path(
+  "raw_data",
+  "2021_92-151_X.csv"
+)
+
+stopifnot(file.exists(geographic_attribute_path))
+
+geographic_attributes <- read_csv(
+  geographic_attribute_path,
+  
+  col_select = c(
+  PRUID_PRIDU,
+  CSDUID_SDRIDU,
+  CSDDGUID_SDRIDUGD,
+  CSDNAME_SDRNOM,
+  CDUID_DRIDU,
+  CDNAME_DRNOM
+  ),
+  
+  # Preserve geographic codes and leading zeroes.
+  col_types = cols(
+    .default = col_character()
+  ),
+  
+  show_col_types = FALSE
+)
+
+# Retain Ontario and reduce the block-level records to distinct
+# subdivision/division combinations.
+
+ontario_crosswalk <- geographic_attributes |>
+  filter(PRUID_PRIDU == "35") |>
+  distinct(
+    CSDUID_SDRIDU,
+    CSDDGUID_SDRIDUGD,
+    CSDNAME_SDRNOM,
+    CDUID_DRIDU,
+    CDNAME_DRNOM
+  ) |>
+  rename(
+    csd_uid = CSDUID_SDRIDU,
+    official_csd_dguid = CSDDGUID_SDRIDUGD,
+    official_csd_name = CSDNAME_SDRNOM,
+    official_cd_uid = CDUID_DRIDU,
+    official_cd_name = CDNAME_DRNOM
+  )
+
+# Inspecting crosswalk size.
+nrow(ontario_crosswalk)
+n_distinct(ontario_crosswalk$csd_uid)
+
+# Identifying subdivisions with more than one distinct combination of the
+# selected geography fields.
+
+crosswalk_conflicts <- ontario_crosswalk |>
+  count(csd_uid, name = "n_crosswalk_rows") |>
+  filter(n_crosswalk_rows > 1)
+
+print(crosswalk_conflicts, n = Inf)
+
+# Stop rather than join an ambiguous crosswalk.
+if(nrow(crosswalk_conflicts) > 0) {
+  stop("Some subdivision codes have multiple crosswalk records. ",
+       "Inspect crosswalk_conflicts before proceeding.")
+}
+
+# Verifying the expected structure before joining.
+stopifnot(
+  !anyNA(ontario_crosswalk$csd_uid),
+  !anyDuplicated(ontario_crosswalk$csd_uid)
+)
+
+# Joining the official crosswalk to the model diagnostics.
+geo_verified <- geo_check |>
+  left_join(
+    ontario_crosswalk,
+    by = "csd_uid"
+  )
+
+# Ensuring that the join did not add or remove model observations.
+stopifnot(
+  nrow(geo_verified) == nrow(geo_check),
+  !anyDuplicated(geo_verified$dguid)
+)
+
+# Inspecting unmatched model subdivisions.
+geo_unmatched <- geo_verified |>
+  filter(is.na(official_cd_uid)) |>
+  select(
+    geo,
+    dguid,
+    csd_uid,
+    cd_uid
+  )
+
+print(geo_unmatched, n = Inf, width = Inf)
+
+# Inspecting disagreements between derived and official identifiers.
+geo_mismatches <- geo_verified |>
+  filter(
+    !is.na(official_cd_uid) &
+      (
+        is.na(official_csd_dguid) |
+          dguid != official_csd_dguid |
+          cd_uid != official_cd_uid
+      )
+  ) |>
+  select(
+    geo,
+    dguid,
+    official_csd_dguid,
+    csd_uid,
+    cd_uid,
+    official_cd_uid,
+    official_cd_name
+  )
+
+print(geo_mismatches, n = Inf, width = Inf)
+
+# Do not proceed with geographic inference if verification fails.
+if(nrow(geo_unmatched) > 0 || nrow(geo_mismatches) > 0) {
+  stop("Geographic crosswalk verification failed. ",
+       "Inspect geo_unmatched and geo_mismatches.")
+}
+
+# Spot-check for Clarington.
+geo_verified |>
+  filter(geo == "Clarington") |>
+  select(
+    geo,
+    dguid,
+    csd_uid,
+    official_csd_dguid,
+    official_csd_name,
+    cd_uid,
+    official_cd_uid,
+    official_cd_name
+  ) |>
+  print(width = Inf)
+
+# Exporting the verified mapping for all model observations.
+write_csv(
+  geo_verified |>
+    select(
+      geo,
+      dguid,
+      csd_uid,
+      official_csd_dguid,
+      official_csd_name,
+      cd_uid,
+      official_cd_uid,
+      official_cd_name
+    ),
+  file.path(
+    regression_output_dir,
+    "verified_csd_to_cd_crosswalk.csv"
+  )
+)
+
+# 14C. Summarizing Model 3 residuals by census division.
+
+# Each residual is observed renter share minus the fitted share.
+# Positive mean residual: Model 3 underpredicts on average within the sampled
+# subdivisions of that division.
+
+regional_residuals_model_3 <- geo_verified |>
+  group_by(
+    official_cd_uid,
+    official_cd_name
+  ) |>
+  summarise(
+    n_subdivisions = n(),
+    
+    mean_residual = mean(residual),
+    median_residual = median(residual),
+    
+    # A standard deviation requires at least two observations.
+    sd_residual = if (n() > 1) sd(residual) else NA_real_,
+    
+    min_residual = min(residual),
+    max_residual = max(residual),
+    
+    positive_residuals = sum(residual > 0),
+    
+    .groups = "drop"
+  ) |>
+  arrange(desc(abs(mean_residual)))
+
+# Inspecting the full table.
+print(
+  regional_residuals_model_3,
+  n = Inf,
+  width = Inf
+)
+
+# Inspecting Durham separately.
+regional_residuals_model_3 |>
+  filter(official_cd_uid == "3518") |>
+  print(width = Inf)
+
+# Summarizing the number and sizes of census-division clusters.
+cluster_size_summary <- regional_residuals_model_3 |>
+  summarise(
+    n_census_divisions = n(),
+    n_singleton_divisions = sum(n_subdivisions == 1),
+    min_cluster_size = min(n_subdivisions),
+    median_cluster_size = median(n_subdivisions),
+    max_cluster_size = max(n_subdivisions)
+  )
+
+print(cluster_size_summary)
+
+# Exporting both tables.
+write_csv(
+  regional_residuals_model_3,
+  file.path(
+    regression_output_dir,
+    "model_3_residuals_by_census_division.csv"
+  )
+)
+
+write_csv(
+  cluster_size_summary,
+  file.path(
+    regression_output_dir,
+    "census_division_cluster_size_summary.csv"
+  )
+)
+
+
+# 14D. Census-division-clustered inference: Model 3
+if(!requireNamespace("clubSandwich", quietly = TRUE)) {
+  stop("Package 'clubSandwich' is required for Step 14D. ",
+       "Install it with install.packages('clubSandwich').")
+}
+
+# Verifying that model_data and geo_verified have the same municipalities in
+# the same order.
+
+stopifnot(
+  nrow(model_data) == nobs(model_3),
+  nrow(geo_verified) == nobs(model_3),
+  
+  identical(
+    as.character(model_data$dguid),
+    as.character(geo_verified$dguid)
+  ),
+  
+  !anyNA(geo_verified$official_cd_uid)
+)
+
+# Cluster labels correspond to the rows used in model_3.
+model_3_clusters <- geo_verified$official_cd_uid
+
+# Confirming the number of clusters.
+length(unique(model_3_clusters))
+
+# Cluster-robust covariance matrix with the CR2 adjustment.
+
+model_3_cr2_vcov <- clubSandwich::vcovCR(
+  model_3,
+  cluster = model_3_clusters,
+  type = "CR2"
+)
+
+# Satterthwaite-adjusted coefficient tests.
+
+model_3_cr2_tests <- clubSandwich::coef_test(
+  model_3,
+  vcov = model_3_cr2_vcov,
+  test = "Satterthwaite"
+)
+
+# Satterthwaite-adjusted 95% confidence intervals.
+model_3_cr2_intervals <- clubSandwich::conf_int(
+  model_3,
+  vcov = model_3_cr2_vcov,
+  test = "Satterthwaite",
+  level = 0.95
+)
+
+print(model_3_cr2_tests)
+print(model_3_cr2_intervals)
+
+# Exporting the CR2 results alongside the existing HC3 comparison.
+# In order to avoid relying on printed row names being preserved, I explicitly
+# added a `term` column.
+
+# Converting the CR2 outputs to ordinary data frames.
+model_3_cr2_tests_table <- as.data.frame(
+  model_3_cr2_tests
+)
+
+model_3_cr2_intervals_table <- as.data.frame(
+  model_3_cr2_intervals
+)
+
+# Preserving coefficient names explicitly.
+model_3_cr2_tests_table$term <- rownames(
+  model_3_cr2_tests_table
+)
+
+model_3_cr2_intervals_table$term <- rownames(
+  model_3_cr2_intervals_table
+)
+
+# Removing row names from the exported tables.
+rownames(model_3_cr2_tests_table) <- NULL
+rownames(model_3_cr2_intervals_table) <- NULL
+
+# Ensuring the coefficient labels are usable.
+stopifnot(
+  !anyDuplicated(model_3_cr2_tests_table$term),
+  !anyDuplicated(model_3_cr2_intervals_table$term),
+  
+  setequal(
+    model_3_cr2_tests_table$term,
+    names(coef(model_3))
+  ),
+  
+  setequal(
+    model_3_cr2_intervals_table$term,
+    names(coef(model_3))
+  )
+)
+
+# Placing the term column first.
+model_3_cr2_tests_table <- model_3_cr2_tests_table |>
+  select(term, everything())
+
+model_3_cr2_intervals_table <- model_3_cr2_intervals_table |>
+  select(term, everything())
+
+# Exporting.
+write_csv(
+  model_3_cr2_tests_table,
+  file.path(
+    regression_output_dir,
+    "model_3_cluster_cr2_tests.csv"
+  )
+)
+
+write_csv(
+  model_3_cr2_intervals_table,
+  file.path(
+    regression_output_dir,
+    "model_3_cluster_cr2_intervals.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 15. Clarington and nearby municipalities
+# ---------------------------------------------------------------------------
+
+local_municipalities <- c(
+  "Clarington",
+  "Oshawa",
+  "Whitby",
+  "Ajax",
+  "Pickering",
+  "Scugog",
+  "Uxbridge",
+  "Brock",
+  "Port Hope",
+  "Cobourg"
+)
+
+local_comparison <- diagnostic_table |>
+  filter(geo %in% local_municipalities) |>
+  select(
+    geo,
+    dguid,
+    population_2021,
+    senior_households,
+    age65_share,
+    median_aftertax_income,
+    density,
+    senior_renter_share,
+    fitted_share,
+    residual,
+    data_quality_flag
+  ) |>
+  arrange(geo)
+
+print(local_comparison, n = Inf, width = Inf)
+
+# Identifying requested municipalities absent from the model sample.
+setdiff(local_municipalities, local_comparison$geo)
+
+# Checking whether Clarington's individual predictors lie inside the model
+# sample's ranges.
+
+# Clarington's predictor values.
+clarington_values <- model_data |>
+  filter(geo == "Clarington") |>
+  select(
+    geo,
+    age65_share,
+    median_aftertax_income,
+    density,
+    log_density
+  )
+
+print(clarington_values, width = Inf)
+
+# Sample ranges for the same variables.
+model_data |>
+  summarise(
+    age_min = min(age65_share),
+    age_max = max(age65_share),
+    income_min = min(median_aftertax_income),
+    income_max = max(median_aftertax_income),
+    density_min = min(density),
+    density_max = max(density),
+    log_density_min = min(log_density),
+    log_density_max = max(log_density)
+  ) |>
+  print(width = Inf)
+
+# Saving the comparison.
+write_csv(
+  local_comparison,
+  file.path(regression_output_dir, "local_municipality_comparison.csv")
+)
+
+# ---------------------------------------------------------------------------
+# 16. Quadratic-income sensitivity check
+# ---------------------------------------------------------------------------
+
+# 16A. Fitting the sensitivity model.
+
+# Fitting the same model with an additional squared-income term.
+# I() calculates income_10k squared within the formula.
+
+model_3_income_quad <- lm(senior_renter_share ~ age65_share +
+    income_10k + I(income_10k^2) + log_density,
+    data = model_data
+)
+
+summary(model_3_income_quad)
+
+# HC3 inference for the sensitivity model.
+income_quad_hc3 <- lmtest::coeftest(
+  model_3_income_quad,
+  vcov. = sandwich::vcovHC(
+    model_3_income_quad,
+    type = "HC3"
+  ),
+  df = df.residual(model_3_income_quad)
+)
+
+print(income_quad_hc3)
+
+# 16B. Comparing residuals against income.
+
+# Keeping the original observations and attaching residuals from both models.
+income_quad_diagnostics <- model_data |>
+  mutate(
+    original_fitted = fitted(model_3),
+    original_residual = residuals(model_3),
+    
+    quadratic_fitted = fitted(model_3_income_quad),
+    quadratic_residual = residuals(model_3_income_quad)
+  )
+
+# Residual plot for the quadratic-income model.
+plot_quad_residuals_income <- ggplot(
+  income_quad_diagnostics, aes(x = income_10k, y = quadratic_residual)
+  ) +
+  geom_hline(
+    yintercept = 0,
+    colour = "darkorange3"
+  ) +
+  geom_point(
+    colour = "darkslategray4",
+    alpha = 0.7
+  ) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    colour = "indianred"
+  ) +
+  labs(
+    title = "Quadratic-Income Model: Residuals vs. Income",
+    x = "Median after-tax household income ($10,000s)",
+    y = "Residual (percentage points)",
+    caption = paste(
+      "Note: Each point represents one Ontario census subdivision.",
+      "The red curve is a smoothed diagnostic guide.",
+      "\nResiduals are observed minus fitted renter shares,",
+      "measured in percentage points.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_quad_residuals_income
+
+ggsave(
+  filename = file.path(
+    regression_output_dir,
+    "06_quadratic_model_residuals_vs_income.png"
+  ),
+  plot = plot_quad_residuals_income,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+
+# 16C. Comparing held-out predictions using the same folds.
+
+# Attaching the original fold assignments and OLS predictions.
+
+income_quad_cv <- model_data |>
+  left_join(
+    cv_predictions |>
+      select(
+        dguid,
+        fold,
+        original_prediction = model_3
+      ),
+    by = "dguid"
+  ) |>
+  mutate(
+    quadratic_prediction = NA_real_
+  )
+
+# Checking the join before fitting.
+stopifnot(
+  nrow(income_quad_cv) == nrow(model_data),
+  !anyDuplicated(income_quad_cv$dguid),
+  !anyNA(income_quad_cv$fold),
+  !anyNA(income_quad_cv$original_prediction)
+)
+
+# Fit on nine folds and predict the held-out fold.
+
+for (i in sort(unique(income_quad_cv$fold))) {
+  
+  train_data <- income_quad_cv |>
+    filter(fold != i)
+  
+  test_data <- income_quad_cv |>
+    filter(fold == i)
+  
+  fold_quad_model <- lm(
+    senior_renter_share ~ age65_share +
+      income_10k + I(income_10k^2) +
+      log_density,
+    data = train_data
+  )
+  
+  income_quad_cv$quadratic_prediction[
+    income_quad_cv$fold == i
+  ] <- predict(
+    fold_quad_model,
+    newdata = test_data
+  )
+}
+
+# Confirm that all held-out predictions were produced.
+stopifnot(
+  !anyNA(income_quad_cv$quadratic_prediction),
+  all(is.finite(income_quad_cv$quadratic_prediction))
+)
+
+# Calculating comparable metrics.
+# Helper for pooled held-out error measures.
+income_cv_metrics <- function(observed, predicted) {
+  data.frame(
+    RMSE = sqrt(mean((observed - predicted)^2)),
+    MAE = mean(abs(observed - predicted)),
+    outside_0_100 = sum(
+      predicted < 0 | predicted > 100)
+  )
+}
+
+income_quad_cv_results <- bind_rows(
+  model_3 = income_cv_metrics(
+    income_quad_cv$senior_renter_share,
+    income_quad_cv$original_prediction
+  ),
+  
+  model_3_quadratic_income = income_cv_metrics(
+    income_quad_cv$senior_renter_share,
+    income_quad_cv$quadratic_prediction
+  ),
+  
+  .id = "model"
+)
+
+print(income_quad_cv_results)
+
+# Checking Clarington's held-out predictions.
+income_quad_cv |>
+  filter(geo == "Clarington") |>
+  select(
+    geo,
+    fold,
+    senior_renter_share,
+    original_prediction,
+    quadratic_prediction
+  ) |>
+  print(width = Inf)
+
+# 16D. Saving the tables.
+# Saving municipality-level fitted values and residuals.
+write_csv(
+  income_quad_diagnostics |>
+    select(
+      geo,
+      dguid,
+      senior_renter_share,
+      income_10k,
+      original_fitted,
+      original_residual,
+      quadratic_fitted,
+      quadratic_residual
+    ),
+  file.path(
+    regression_output_dir,
+    "income_quadratic_diagnostics.csv")
+)
+
+# Saving held-out predictions.
+write_csv(
+  income_quad_cv |>
+    select(
+      geo,
+      dguid,
+      fold,
+      senior_renter_share,
+      original_prediction,
+      quadratic_prediction
+    ),
+  file.path(
+    regression_output_dir,
+    "income_quadratic_cv_predictions.csv")
+)
+
+# Saving the pooled comparison.
+write_csv(
+  income_quad_cv_results,
+  file.path(
+    regression_output_dir,
+    "income_quadratic_cv_results.csv")
+)
+
+# Creating a table of quadratice-model HC3 results.
+# It uses the same residual degrees of freedom as income_quad_hc3.
+
+income_quad_df <- df.residual(model_3_income_quad)
+
+income_quad_critical <- qt(0.975, df = income_quad_df)
+
+income_quad_hc3_table <- data.frame(
+  term = rownames(income_quad_hc3),
+  
+  estimate = income_quad_hc3[, "Estimate"],
+  hc3_se = income_quad_hc3[, "Std. Error"],
+  t_statistic = income_quad_hc3[, "t value"],
+  p_value = income_quad_hc3[, "Pr(>|t|)"],
+  
+  lower_95 = income_quad_hc3[, "Estimate"] -
+    income_quad_critical * income_quad_hc3[, "Std. Error"],
+  
+  upper_95 = income_quad_hc3[, "Estimate"] +
+    income_quad_critical * income_quad_hc3[, "Std. Error"],
+  
+  row.names = NULL
+)
+
+print(income_quad_hc3_table, row.names = FALSE)
+
+write_csv(
+  income_quad_hc3_table,
+  file.path(
+    regression_output_dir,
+    "income_quadratic_hc3_coefficients.csv")
+)
+
+# ---------------------------------------------------------------------------
+# 17. Geographic sensitivity: quadratic-income model
+# ---------------------------------------------------------------------------
+
+# 17A. Joining quadratic-model residuals to the verified geography.
+
+quadratic_geo <- geo_verified |>
+  select(
+    geo,
+    dguid,
+    official_cd_uid,
+    official_cd_name
+  ) |>
+  left_join(
+    income_quad_diagnostics |>
+      select(
+        dguid,
+        quadratic_fitted,
+        quadratic_residual
+      ),
+    by = "dguid"
+  )
+
+# Verifying the join and model-row alignment.
+stopifnot(
+  nrow(quadratic_geo) == nobs(model_3_income_quad),
+  
+  !anyDuplicated(quadratic_geo$dguid),
+  !anyNA(quadratic_geo$official_cd_uid),
+  !anyNA(quadratic_geo$quadratic_residual),
+  
+  identical(
+    as.character(model_data$dguid),
+    as.character(quadratic_geo$dguid)
+  )
+)
+
+# 17B. Summarizing quadratic-model residuals by census division.
+
+regional_residuals_quadratic <- quadratic_geo |>
+  group_by(
+    official_cd_uid,
+    official_cd_name
+  ) |>
+  summarise(
+    n_subdivisions = n(),
+    
+    mean_residual = mean(quadratic_residual),
+    median_residual = median(quadratic_residual),
+    
+    sd_residual = if (n() > 1) {
+      sd(quadratic_residual)
+    } else {
+      NA_real_
+    },
+    
+    min_residual = min(quadratic_residual),
+    max_residual = max(quadratic_residual),
+    
+    positive_residuals = sum(quadratic_residual > 0),
+    
+    .groups = "drop"
+  ) |>
+  arrange(desc(abs(mean_residual)))
+
+print(
+  regional_residuals_quadratic,
+  n = Inf,
+  width = Inf
+)
+
+# Inspecting Durham separately.
+regional_residuals_quadratic |>
+  filter(official_cd_uid == "3518") |>
+  print(width = Inf)
+
+# Creating a direct comparison of the mean residuals under the two models:
+regional_model_comparison <- regional_residuals_model_3 |>
+  select(
+    official_cd_uid,
+    official_cd_name,
+    n_subdivisions,
+    original_mean_residual = mean_residual
+  ) |>
+  left_join(
+    regional_residuals_quadratic |>
+      select(
+        official_cd_uid,
+        quadratic_mean_residual = mean_residual
+      ),
+    by = "official_cd_uid"
+  ) |>
+  mutate(
+    change_in_mean_residual =
+      quadratic_mean_residual - original_mean_residual
+  ) |>
+  arrange(desc(abs(original_mean_residual)))
+
+print(
+  regional_model_comparison,
+  n = Inf,
+  width = Inf
+)
+
+# Exporting.
+write_csv(
+  regional_residuals_quadratic,
+  file.path(
+    regression_output_dir,
+    "quadratic_model_residuals_by_census_division.csv"
+  )
+)
+
+write_csv(
+  regional_model_comparison,
+  file.path(
+    regression_output_dir,
+    "regional_residuals_model_comparison.csv"
+  )
+)
+
+# 17C. Census-division-clustered inference for the quadratic-income model.
+
+quadratic_clusters <- quadratic_geo$official_cd_uid
+
+quadratic_cr2_vcov <- clubSandwich::vcovCR(
+  model_3_income_quad,
+  cluster = quadratic_clusters,
+  type = "CR2"
+)
+
+quadratic_cr2_tests <- clubSandwich::coef_test(
+  model_3_income_quad,
+  vcov = quadratic_cr2_vcov,
+  test = "Satterthwaite"
+)
+
+quadratic_cr2_intervals <- clubSandwich::conf_int(
+  model_3_income_quad,
+  vcov = quadratic_cr2_vcov,
+  test = "Satterthwaite",
+  level = 0.95
+)
+
+print(quadratic_cr2_tests)
+print(quadratic_cr2_intervals)
+
+# Preparing exports.
+quadratic_cr2_tests_table <- as.data.frame(quadratic_cr2_tests)
+
+quadratic_cr2_intervals_table <- as.data.frame(quadratic_cr2_intervals)
+
+quadratic_cr2_tests_table$term <- rownames(quadratic_cr2_tests_table)
+
+quadratic_cr2_intervals_table$term <- rownames(quadratic_cr2_intervals_table)
+
+rownames(quadratic_cr2_tests_table) <- NULL
+rownames(quadratic_cr2_intervals_table) <- NULL
+
+stopifnot(
+  !anyDuplicated(quadratic_cr2_tests_table$term),
+  !anyDuplicated(quadratic_cr2_intervals_table$term),
+  
+  setequal(
+    quadratic_cr2_tests_table$term,
+    names(coef(model_3_income_quad))
+  ),
+  
+  setequal(
+    quadratic_cr2_intervals_table$term,
+    names(coef(model_3_income_quad))
+  )
+)
+
+quadratic_cr2_tests_table <- quadratic_cr2_tests_table |>
+  select(term, everything())
+
+quadratic_cr2_intervals_table <- quadratic_cr2_intervals_table |>
+  select(term, everything())
+
+# Saving:
+# Primarily for comparing against the existing 
+# `income_quadratic_hc3_coefficients.csv`
+write_csv(
+  quadratic_cr2_tests_table,
+  file.path(
+    regression_output_dir,
+    "quadratic_model_cluster_cr2_tests.csv"
+  )
+)
+
+write_csv(
+  quadratic_cr2_intervals_table,
+  file.path(
+    regression_output_dir,
+    "quadratic_model_cluster_cr2_intervals.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 18. Influence sensitivity: quadratic-income model
+# ---------------------------------------------------------------------------
+
+# 18A. Identifying the quadratic model's influential observations.
+
+# Confirming the model and data have matching observations.
+stopifnot(nrow(model_data) == nobs(model_3_income_quad),
+          !anyDuplicated(model_data$dguid))
+
+# Attaching quadratic-model diagnostics to the model data.
+quadratic_influence <- model_data |>
+  mutate(
+    quadratic_fitted = fitted(model_3_income_quad),
+    quadratic_residual = residuals(model_3_income_quad),
+    quadratic_std_residual = rstandard(model_3_income_quad),
+    quadratic_leverage = hatvalues(model_3_income_quad),
+    quadratic_cooks = cooks.distance(model_3_income_quad)
+  ) |>
+  arrange(desc(quadratic_cooks))
+
+# Inspecting the ten largest Cook's distances.
+quadratic_influence |>
+  select(
+    geo,
+    dguid,
+    senior_renter_share,
+    quadratic_fitted,
+    quadratic_residual,
+    quadratic_std_residual,
+    quadratic_leverage,
+    quadratic_cooks,
+    data_quality_flag
+  ) |>
+  head(10) |>
+  print(width = Inf)
+
+# Identifying the three largest Cook's distances.
+quadratic_top_3 <- quadratic_influence |>
+  slice_head(n = 3)
+
+quadratic_top_3 |>
+  select(
+    geo,
+    dguid,
+    quadratic_cooks
+  ) |>
+  print(width = Inf)
+
+# Saving the full diagnostics table and the selected cases.
+write_csv(
+  quadratic_influence,
+  file.path(
+    regression_output_dir,
+    "quadratic_influence_all.csv"
+  )
+)
+
+write_csv(
+  quadratic_top_3,
+  file.path(
+    regression_output_dir,
+    "quadratic_influence_top_3.csv"
+  )
+)
+
+# 18B. Refitting without the three most-influential observations.
+
+# Removing the three selected subdivisions for sensitivity analysis.
+quadratic_no_top3_data <- model_data |>
+  filter(!dguid %in% quadratic_top_3$dguid)
+
+# Confirming that exactly three observations were removed.
+stopifnot(nrow(quadratic_no_top3_data) == nrow(model_data) - 3)
+
+# Refitting the same specification.
+quadratic_no_top3 <- lm(senior_renter_share ~ age65_share + 
+                          income_10k + I(income_10k^2) + log_density,
+                        data = quadratic_no_top3_data)
+
+# Comparing sample sizes.
+c(full_sample = nobs(model_3_income_quad),
+  no_top_3 = nobs(quadratic_no_top3))
+
+# 18C. Comparing HC3 coefficients and intervals.
+# This should create a long-format table with one row per coefficient per
+# sample; saving both estimates and uncertainty, so as to compare them without
+# relying on the console in my R environment.
+
+# Extracting HC3 estimates and 95% confidence intervals for one linear model.
+
+extract_hc3_table <- function(model, sample_name) {
+  
+  robust_test <- lmtest::coeftest(
+    model,
+    vcov. = sandwich::vcovHC(
+      model,
+      type = "HC3"
+    ),
+    df = df.residual(model)
+  )
+  
+  critical_value <- qt(
+    0.975,
+    df = df.residual(model)
+  )
+  
+  data.frame(
+    sample = sample_name,
+    n = nobs(model),
+    
+    term = rownames(robust_test),
+    estimate = robust_test[, "Estimate"],
+    hc3_se = robust_test[, "Std. Error"],
+    t_statistic = robust_test[, "t value"],
+    p_value = robust_test[, "Pr(>|t|)"],
+    
+    lower_95 = robust_test[, "Estimate"] -
+      critical_value * robust_test[, "Std. Error"],
+    
+    upper_95 = robust_test[, "Estimate"] +
+      critical_value * robust_test[, "Std. Error"],
+    
+    row.names = NULL
+  )
+}
+
+# Comparing the full sample with the restricted sample.
+quadratic_influence_hc3 <- bind_rows(
+  extract_hc3_table(
+    model_3_income_quad,
+    "Full sample"
+  ),
+  
+  extract_hc3_table(
+    quadratic_no_top3,
+    "Excluding top 3 Cook's distance"
+  )
+)
+
+print(
+  quadratic_influence_hc3,
+  row.names = FALSE
+)
+
+write_csv(
+  quadratic_influence_hc3,
+  file.path(
+    regression_output_dir,
+    "quadratic_influence_hc3_comparison.csv"
+  )
+)
+
+# 18D. Comparing the fitted income curves.
+# The following code should create illustrative predictions across the full
+# sample's observed income range, holding age share and log density fixed at
+# their full-sample means.
+
+# Creating an income grid across the observed sample range.
+quadratic_income_grid <- data.frame(
+  income_10k = seq(
+    from = min(model_data$income_10k),
+    to = max(model_data$income_10k),
+    length.out = 100
+  ),
+  
+  age65_share = mean(model_data$age65_share),
+  log_density = mean(model_data$log_density)
+)
+
+# Predicting using both fitted models.
+quadratic_income_grid <- quadratic_income_grid |>
+  mutate(
+    full_sample = predict(
+      model_3_income_quad,
+      newdata = quadratic_income_grid
+    ),
+    
+    no_top_3 = predict(
+      quadratic_no_top3,
+      newdata = quadratic_income_grid
+    ),
+    
+    difference = no_top_3 - full_sample
+  )
+
+# Inspecting the prediction differences.
+summary(quadratic_income_grid$difference)
+
+# Saving the curve values.
+write_csv(
+  quadratic_income_grid,
+  file.path(
+    regression_output_dir,
+    "quadratic_influence_income_curve_data.csv"
+  )
+)
+
+# Creating and exporting the figure.
+plot_quadratic_influence <- ggplot(
+  quadratic_income_grid, aes(x = income_10k)
+  ) +
+  geom_line(
+    aes(
+      y = full_sample,
+      colour = "Full sample"
+    ),
+    linewidth = 0.9
+  ) +
+  geom_line(
+    aes(
+      y = no_top_3,
+      colour = "Excluding top 3"
+    ),
+    linewidth = 0.9,
+    linetype = "dashed"
+  ) +
+  scale_colour_manual(
+    values = c(
+      "Full sample" = "darkslategray4",
+      "Excluding top 3" = "indianred"
+    )
+  ) +
+  labs(
+    title = "Quadratic Income Relationship: Influence Check",
+    x = "Median after-tax household income ($10,000s)",
+    y = "Fitted senior-maintainer renter share (%)",
+    colour = "Model sample",
+    
+    caption = paste(
+      "Note: Age share and log density are held at their",
+      "full-sample means. Curves are fitted, not causal effects.",
+      "\nThe dashed curve excludes the three observations",
+      "with the largest quadratic-model Cook's distances.",
+      "\n", regression_source
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.caption = element_text(hjust = 0, size = 8)
+  )
+
+plot_quadratic_influence
+
+ggsave(
+  filename = file.path(
+    regression_output_dir,
+    "07_quadratic_income_influence_comparison.png"
+  ),
+  plot = plot_quadratic_influence,
+  width = 9,
+  height = 6,
+  units = "in",
+  dpi = 600
+)
+```
+
+## 4. Scenarios and Economics
+
+```{r scenarios-economics}
+# I'll start with the demographic and household baseline, with the intent to
+# establish what is known before introducing assumptions about future renters,
+# product preference, or project capture.
+
+# The previously prepared files for Clarington region are:
+## A 2021 Clarington household-tenure baseline in the analysis dataset.
+## A prepared Durham population-projection workbook covering 2025-2051, with
+## counts for ages 65+, 75+, and 85+ (Ontario Ministry of Finance).
+## Separate extracts for Clarington's broader population and household
+## projections, which may be inspected in the coming steps.
+
+# Keeping two distinctions visible from the very outset:
+## 1. Clarington and Durham are different geographies. Durham population
+## projections provide regional context; but they are not Clarington-specific
+## forecasts.
+## 2. People and households are fundamentally different units. Durham's
+## projected 65+ population cannot be directly treated as the number of future
+## senior-maintainer households or prospective renters.
+
+# ---------------------------------------------------------------------------
+# 1. Packages and output folder
+# ---------------------------------------------------------------------------
+
+# Creating a dedicated folder for this stage's outputs.
+scenario_output_dir <- file.path(
+  "outputs",
+  "scenarios_and_economics"
+)
+
+dir.create(
+  scenario_output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ---------------------------------------------------------------------------
+# 2. Clarington: 2021 census baseline
+# ---------------------------------------------------------------------------
+analysis_data <- read_csv(
+  file.path(
+    "processed_data",
+    "ontario_senior_tenure_analysis_initial.csv"
+  ),
+  
+  col_types = cols(
+    data_quality_flag = col_character()
+  ),
+  
+  show_col_types = FALSE
+)
+
+# Selecting Clarington using its 2021 census geographic identifier.
+clarington_baseline <- analysis_data |>
+  filter(dguid == "2021A00053518017") |>
+  transmute(
+    geography = geo,
+    census_year = 2021,
+    
+    population_2021,
+    age65_share,
+    
+    senior_households,
+    senior_renter_households,
+    senior_renter_share
+  )
+
+# Ensuring that the identifier matched exactly one record.
+stopifnot(nrow(clarington_baseline) == 1)
+
+print(clarington_baseline, width = Inf)
+
+# Exporting the baseline.
+write_csv(
+  clarington_baseline,
+  file.path(
+    scenario_output_dir,
+    "clarington_2021_baseline.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 3. Durham Region: population projections by age
+# ---------------------------------------------------------------------------
+
+durham_projection_path <- file.path(
+  "processed_data",
+  "durham_age_population_projections_extract.xlsx"
+)
+
+stopifnot(file.exists(durham_projection_path))
+
+durham_projection_raw <- read_excel(
+  path = durham_projection_path,
+  sheet = "durham_pop_projection_by_age"
+)
+
+# Inspecting the imported column names and first observations.
+names(durham_projection_raw)
+
+head(durham_projection_raw) |>
+  print(width = Inf)
+
+# Selecting the total population series for Durham.
+durham_projection <- durham_projection_raw |>
+  filter(
+    `REGION NAME` == "DURHAM",
+    GENDER == "TOTAL BOTH GENDERS"
+  ) |>
+  transmute(
+    year = `YEAR (JULY 1)`,
+    
+    geography = `REGION NAME`,
+    
+    total_population = TOTAL,
+    population_65_plus = `65 Plus`,
+    population_75_plus = `75 Plus`,
+    population_85_plus = `85 Plus`
+  ) |>
+  arrange(year)
+
+# Basic checks before using the projections.
+stopifnot(
+  nrow(durham_projection) > 0,
+  !anyDuplicated(durham_projection$year),
+  !anyNA(durham_projection$year),
+  !anyNA(durham_projection$population_65_plus),
+  all(durham_projection$population_65_plus >= 0),
+  all(durham_projection$population_75_plus <=
+        durham_projection$population_65_plus),
+  all(durham_projection$population_85_plus <=
+        durham_projection$population_75_plus)
+)
+
+# Inspecting selected years.
+durham_projection |>
+  filter(year %in% c(2025, 2035, 2051)) |>
+  print(width = Inf)
+
+# Saving the selected projection series.
+write_csv(
+  durham_projection,
+  file.path(
+    scenario_output_dir,
+    "durham_population_projections_by_age.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 4. Durham: projected change in older population
+# ---------------------------------------------------------------------------
+
+# Extracting the start and end values for the selected years.
+durham_selected_years <- durham_projection |>
+  filter(year %in% c(2025, 2035, 2051))
+
+stopifnot(setequal(durham_selected_years$year, c(2025, 2035, 2051)))
+
+durham_2025 <- durham_selected_years |>
+  filter(year == 2025)
+
+durham_2035 <- durham_selected_years |>
+  filter(year == 2035)
+
+durham_2051 <- durham_selected_years |>
+  filter(year == 2051)
+
+# One row per age category and projection period.
+durham_growth_summary <- data.frame(
+  geography = "Durham Region",
+  
+  age_group = rep(
+    c("65+", "75+", "85+"),
+    times = 2
+  ),
+  
+  start_year = rep(2025, 6),
+  
+  end_year = rep(
+    c(2035, 2051),
+    each = 3
+  ),
+  
+  start_population = rep(
+    c(
+      durham_2025$population_65_plus,
+      durham_2025$population_75_plus,
+      durham_2025$population_85_plus
+    ),
+    times = 2
+  ),
+  
+  end_population = c(
+    durham_2035$population_65_plus,
+    durham_2035$population_75_plus,
+    durham_2035$population_85_plus,
+    
+    durham_2051$population_65_plus,
+    durham_2051$population_75_plus,
+    durham_2051$population_85_plus
+  )) |>
+  mutate(
+    absolute_change = end_population - start_population,
+    
+    percentage_change =
+      100 * absolute_change / start_population)
+
+print(durham_growth_summary, row.names = FALSE)
+
+# Exporting Durham's growth summary.
+write_csv(
+  durham_growth_summary,
+  file.path(
+    scenario_output_dir,
+    "durham_older_population_growth_summary.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 5. Clarington population and household context
+# ---------------------------------------------------------------------------
+
+clarington_growth_path <- file.path(
+  "processed_data",
+  "growth_study_and_housing_assessment_manual_extract.xlsx"
+)
+
+stopifnot(file.exists(clarington_growth_path))
+
+# Importing the manually prepared growth-study extract.
+clarington_growth_raw <- read_excel(
+  path = clarington_growth_path,
+  sheet = "growth_study"
+)
+
+# Inspecting source columns and rows.
+names(clarington_growth_raw)
+
+print(clarington_growth_raw, n = Inf, width = Inf)
+
+# Keeping the historical and forecast level rows.
+# The worksheet's second column contains the year.
+# The prepared worksheet also includes historical, forecast, and incremental-
+# change-rows, alongside source notes. The code below retains only rows whose
+# second column is a single four-digit year.
+
+clarington_growth <- clarington_growth_raw |>
+  filter(
+    !is.na(.data[["...2"]]),
+    grepl("^[0-9]{4}$", .data[["...2"]])
+  ) |>
+  transmute(
+    geography = "Clarington",
+    
+    year = as.integer(.data[["...2"]]),
+    
+    # The extract distinguishes historical and forecast periods.
+    series_type = if_else(
+      year <= 2021,
+      "Historical",
+      "Forecast"
+    ),
+    
+    population_including_undercount =
+      `Population (Including Census Undercount)`,
+    
+    population_excluding_undercount =
+      `Population Excluding Undercount`,
+    
+    institutional_population =
+      `Institutional Population`,
+    
+    population_excluding_institutional =
+      `Population Excluding Institutional Population`,
+    
+    total_households =
+      `Total Housholds`
+  ) |>
+  arrange(year)
+
+# Confirming imported column name; due to a previous error.
+names(clarington_growth_raw)
+
+# Confirming that the year series is present and unique.
+stopifnot(
+  nrow(clarington_growth) > 0,
+  !anyDuplicated(clarington_growth$year),
+  !anyNA(clarington_growth$year),
+  
+  !anyNA(clarington_growth$population_excluding_undercount),
+  !anyNA(clarington_growth$total_households),
+  
+  all(clarington_growth$population_excluding_undercount >= 0),
+  all(clarington_growth$total_households >= 0)
+)
+
+print(clarington_growth, n = Inf, width = Inf)
+
+# Exporting the cleaned context table.
+write_csv(
+  clarington_growth,
+  file.path(
+    scenario_output_dir,
+    "clarington_growth_study_population_households.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 6. Comparing baseline 2021 population figures
+# ---------------------------------------------------------------------------
+
+# The census baseline reports Clarington's 2021 population as 101,427.
+# The growth-study extract reports 101,430 for population excluding undercount.
+# Whilst the figures are very close, their published values should be retained
+# and their separate sources should be explicitly identified, rather than being
+# forced to match.
+
+clarington_growth_2021 <- clarington_growth |>
+  filter(year == 2021)
+
+stopifnot(nrow(clarington_growth_2021) == 1)
+
+clarington_2021_comparison <- data.frame(
+  geography = "Clarington", 
+  year = 2021,
+  
+  census_population =
+    clarington_baseline$population_2021,
+  
+  growth_study_population_excluding_undercount =
+    clarington_growth_2021$population_excluding_undercount,
+  
+  growth_study_population_including_undercount =
+    clarington_growth_2021$population_including_undercount
+  ) |>
+  mutate(
+    difference_excluding_undercount =
+      growth_study_population_excluding_undercount - census_population)
+
+print(clarington_2021_comparison, row.names = FALSE)
+
+# Exporting the audit table.
+write_csv(
+  clarington_2021_comparison,
+  file.path(
+    scenario_output_dir,
+    "clarington_2021_population_comparison.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 7. Clarington Housing Needs Assessment: 2035 context
+# ---------------------------------------------------------------------------
+
+# This workbook was already assigned in Step 5:
+# clarington_growth_path
+
+hna_population_raw <- read_excel(
+  path = clarington_growth_path,
+  sheet = "housing_assessment_6.3.1"
+)
+
+hna_households_raw <- read_excel(
+  path = clarington_growth_path,
+  sheet = "housing_assessment_6.3.2"
+)
+
+# Inspecting the imported extracts before selecting values.
+print(hna_population_raw, n = Inf, width = Inf)
+
+print(hna_households_raw, n = Inf, width = Inf)
+
+# Creating a header to select one value safely.
+# Some labels in the manual extract occur on rows where `Characteristic` is
+# blank, as the source table uses merged cells. The helper below selects the
+# relevant row and stops if it finds anything other than one value.
+
+# Select exactly one value from the prepared extract.
+
+extract_one_value <- function(data, row_condition, label) {
+  
+  selected <- data |>
+    filter({{ row_condition }}) |>
+    pull(Value)
+  
+  if (length(selected) != 1 || is.na(selected)) {
+    stop(paste("Expected exactly one non-missing value for:", label))}
+  selected}
+
+# ---------------------------------------------------------------------------
+# 8. Extracting selected 2035 population and household figures
+# ---------------------------------------------------------------------------
+
+# The age-band label in the prepared workbook uses an en dash. The `gsub()`
+# step below normalizes it to an ordinary hyphen before selecting the values.
+
+# Normalizing the age-band dash in the population extract.
+hna_population_checked <- hna_population_raw |>
+  mutate(data_label = gsub("\u2013", "-", Data))
+
+# Population values.
+hna_population_2035 <- extract_one_value(
+  hna_population_checked,
+  Characteristic == "Anticipated population" &
+    data_label == "Total",
+  "2035 total population"
+)
+
+hna_population_65_84 <- extract_one_value(
+  hna_population_checked,
+  data_label == "65-84",
+  "2035 population aged 65-84"
+)
+
+hna_population_85_plus <- extract_one_value(
+  hna_population_checked,
+  data_label == "85+",
+  "2035 population aged 85+"
+)
+
+# The household worksheet imports `Values` as text because the sheet also
+# contains symbols such as `*`. Selecting only the numeric fields needed and
+# checking conversion explicitly.
+
+# Household values.
+hna_households_2035_text <- extract_one_value(
+  hna_households_raw,
+  Characteristic == "Anticipated number of households" &
+    Data == "Total",
+  "2035 total households"
+)
+
+hna_renter_2035_text <- extract_one_value(
+  hna_households_raw,
+  Data == "Renter",
+  "2035 renter households"
+)
+
+hna_owner_2035_text <- extract_one_value(
+  hna_households_raw,
+  Data == "Owner" &
+    !is.na(Value) &
+    grepl("^[0-9]+$", trimws(Value)),
+  "2035 owner households"
+)
+
+# Check as I ran into an error with matching rows for 2035 owner households.
+hna_owner_2035_text
+
+# Additional more explicit inspection of the two rows in the extract itself.
+hna_households_raw |>
+  filter(Data == "Owner") |>
+  print(width = Inf)
+
+# Converting the selected values to numbers.
+hna_households_2035 <- as.numeric(hna_households_2035_text)
+hna_renter_2035 <- as.numeric(hna_renter_2035_text)
+hna_owner_2035 <- as.numeric(hna_owner_2035_text)
+
+stopifnot(
+  !is.na(hna_households_2035),
+  !is.na(hna_renter_2035),
+  !is.na(hna_owner_2035)
+)
+
+# Now creating the context table.
+
+# One-row summary.
+clarington_hna_2035 <- data.frame(
+  geography = "Clarington",
+  projection_year = 2035,
+  
+  population_total = hna_population_2035,
+  population_65_84 = hna_population_65_84,
+  population_85_plus = hna_population_85_plus,
+  
+  households_total = hna_households_2035,
+  renter_households_all_ages = hna_renter_2035,
+  owner_households_all_ages = hna_owner_2035
+  ) |>
+  mutate(
+    # Derived from the two reported age categories.
+    population_65_plus =
+      population_65_84 + population_85_plus,
+    
+    # All-age household renter share.
+    renter_share_all_ages =
+      100 * renter_households_all_ages / households_total,
+    
+    # Preserving and exposing the published one-household difference.
+    tenure_sum_difference =
+      renter_households_all_ages +
+      owner_households_all_ages -
+      households_total
+  )
+
+print(clarington_hna_2035)
+print(as_tibble(clarington_hna_2035), width = Inf)
+
+# Exporting the context table.
+write_csv(
+  clarington_hna_2035,
+  file.path(
+    scenario_output_dir,
+    "clarington_housing_needs_2035_context.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 9. Auditing the 2035 projected population age bands
+# ---------------------------------------------------------------------------
+
+# This step checks the population-band discrepancy and saves it for the
+# research trail.
+
+# Select the six reported age bands.
+hna_age_bands <- hna_population_checked |>
+  filter(
+    data_label %in% c(
+      "0-14",
+      "15-19",
+      "20-24",
+      "25-64",
+      "65-84",
+      "85+"
+    )
+  ) |>
+  transmute(
+    geography = "Clarington",
+    projection_year = 2035,
+    age_band = data_label,
+    projected_population = Value
+  )
+
+# Verifying that each age band is present exactly once.
+expected_age_bands <- c(
+  "0-14",
+  "15-19",
+  "20-24",
+  "25-64",
+  "65-84",
+  "85+"
+)
+
+stopifnot(
+  nrow(hna_age_bands) == length(expected_age_bands),
+  !anyDuplicated(hna_age_bands$age_band),
+  setequal(hna_age_bands$age_band, expected_age_bands),
+  !anyNA(hna_age_bands$projected_population)
+)
+
+hna_age_audit <- data.frame(
+  geography = "Clarington",
+  projection_year = 2035,
+  
+  reported_population_total =
+    hna_population_2035,
+  
+  sum_of_reported_age_bands =
+    sum(hna_age_bands$projected_population)
+  ) |>
+  mutate(
+    age_band_sum_difference =
+      sum_of_reported_age_bands -
+      reported_population_total
+  )
+
+print(hna_age_audit, row.names = FALSE)
+
+# Exporting both the age bands and the audit.
+write_csv(
+  hna_age_bands,
+  file.path(
+    scenario_output_dir,
+    "clarington_hna_2035_age_bands.csv"
+  )
+)
+
+write_csv(
+  hna_age_audit,
+  file.path(
+    scenario_output_dir,
+    "clarington_hna_2035_age_audit.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 10. Illustrative 2035 senior-maintainer household scenarios
+# ---------------------------------------------------------------------------
+
+# The HNA reports projected headship rates for people aged 65+ in 2031 and 
+# 2036, but does not provide a 2035 rate in Table 4.
+# As such, we linearly interpolate between the two published rates.
+
+# Source: Municipality of Clarington Housing Needs Assessment (2025),
+# Table 4, p. 41. Rates are expressed here as decimals.
+
+hna_headship_65_2021 <- 0.559
+hna_headship_65_2031 <- 0.544
+hna_headship_65_2036 <- 0.537
+
+hna_headship_65_2035 <-
+  hna_headship_65_2031 +
+  (2035 - 2031) / (2036 - 2031) *
+  (hna_headship_65_2036 - hna_headship_65_2031)
+
+# Selecting the two published 2035 age bands covering people aged 65+.
+senior_age_bands_2035 <- hna_age_bands |>
+  filter(age_band %in% c("65-84", "85+"))
+
+stopifnot(
+  nrow(senior_age_bands_2035) == 2,
+  setequal(senior_age_bands_2035$age_band, c("65-84", "85+")),
+  !anyNA(senior_age_bands_2035$projected_population)
+)
+
+senior_population_2035 <-
+  sum(senior_age_bands_2035$projected_population)
+
+# Reading the baseline export created earlier in the script.
+# These are households by the age of their primary maintainer.
+senior_baseline <- read_csv(
+  file.path(scenario_output_dir, "clarington_2021_baseline.csv"),
+  show_col_types = FALSE
+  ) |>
+  filter(geography == "Clarington", census_year == 2021)
+
+stopifnot(
+  nrow(senior_baseline) == 1,
+  !is.na(senior_baseline$senior_households),
+  !is.na(senior_baseline$senior_renter_households),
+  senior_baseline$senior_households > 0,
+  senior_baseline$senior_renter_households >= 0,
+  senior_baseline$senior_renter_households <=
+    senior_baseline$senior_households
+)
+
+senior_renter_share_2021 <-
+  senior_baseline$senior_renter_households /
+  senior_baseline$senior_households
+
+# Both scenarios hold the 2021 senior renter share constant.
+# The results are illustrative estimates, not published HNA projections.
+clarington_senior_household_scenarios <- tibble(
+  geography = "Clarington",
+  projection_year = 2035,
+  
+  scenario = c(
+    "Interpolated HNA headship trend",
+    "Constant HNA 2021 headship rate"
+  ),
+  
+  senior_population = senior_population_2035,
+  
+  senior_headship_rate = c(
+    hna_headship_65_2035,
+    hna_headship_65_2021
+  ),
+  
+  assumed_senior_renter_share = senior_renter_share_2021
+  ) |>
+  mutate(
+    estimated_senior_households =
+      senior_population * senior_headship_rate,
+    
+    estimated_senior_renter_households =
+      estimated_senior_households * assumed_senior_renter_share,
+    
+    # Rounding only for the final displayed/exported household counts.
+    estimated_senior_households_rounded =
+      round(estimated_senior_households),
+    
+    estimated_senior_renter_households_rounded =
+      round(estimated_senior_renter_households)
+  )
+
+print(clarington_senior_household_scenarios, width = Inf)
+
+write_csv(
+  clarington_senior_household_scenarios,
+  file.path(
+    scenario_output_dir,
+    "clarington_senior_household_scenarios_2035.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 11. Historical affordability and rental-market benchmarks
+# ---------------------------------------------------------------------------
+
+# The HNA reports 2020 median BEFORE-TAX household incomes for:
+# 1. All Clarington households
+# 2. Clarington renter households
+
+# These are historical municipality-wide benchmarks. They do not identify
+# the income of households with a primary maintainer aged 65+.
+
+# Source: Municipality of Clarington Housing Needs Assessment (2025),
+# section 3.1.1, p. 36.
+
+clarington_income_benchmarks <- tibble(
+  geography = "Clarington",
+  
+  income_year = 2020,
+  
+  household_group = c(
+    "All households",
+    "Renter households"
+  ),
+  
+  income_measure = "Median annual before-tax household income",
+  
+  annual_income = c(
+    112000,
+    67000
+  ),
+  
+  source = paste(
+    "Clarington Housing Needs Assessment (2025),",
+    "section 3.1.1, p. 36"
+  )
+)
+
+# Calculating the monthly shelter-cost threshold corresponding to 30% of 
+# before-tax income.
+
+# Shelter costs are broader than rent alone. The calculation does not
+# estimate how much rent can be paid after utilities or other costs.
+
+shelter_cost_share <- 0.30
+
+stopifnot(
+  all(!is.na(clarington_income_benchmarks$annual_income)),
+  all(clarington_income_benchmarks$annual_income > 0),
+  shelter_cost_share > 0,
+  shelter_cost_share < 1
+)
+
+clarington_affordability_benchmarks <-
+  clarington_income_benchmarks |>
+  mutate(
+    assumed_shelter_cost_share = shelter_cost_share,
+    monthly_shelter_cost_threshold =
+      annual_income * assumed_shelter_cost_share / 12
+  )
+
+print(clarington_affordability_benchmarks, width = Inf)
+
+write_csv(
+  clarington_affordability_benchmarks,
+  file.path(
+    scenario_output_dir,
+    "clarington_historical_affordability_benchmarks.csv"
+  )
+)
+
+
+# Recording historical average rents separately. The HNA reports these for
+# all unit sizes; they are not senior-specific or new-development rents.
+
+# Source: Clarington Housing Needs Assessment (2025), section 5.4.1,
+# p. 67; CMHC Rental Market Survey as reported in the HNA.
+
+clarington_historical_rents <- tibble(
+  geography = "Clarington",
+  
+  rent_year = c(2021, 2024),
+  
+  rent_measure = "Nominal average monthly rent, all unit sizes",
+  
+  monthly_rent = c(1267, 1563),
+  
+  source = paste(
+    "Clarington Housing Needs Assessment (2025),",
+    "section 5.4.1, p. 67;",
+    "CMHC Rental Market Survey as reported in the HNA"
+  )
+)
+
+stopifnot(
+  !anyNA(clarington_historical_rents$monthly_rent),
+  all(clarington_historical_rents$monthly_rent > 0),
+  !anyDuplicated(clarington_historical_rents$rent_year)
+)
+
+print(clarington_historical_rents, width = Inf)
+
+write_csv(
+  clarington_historical_rents,
+  file.path(
+    scenario_output_dir,
+    "clarington_historical_average_rents.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 12. Clarington Gardens: illustrative rent and affordability screen
+# ---------------------------------------------------------------------------
+
+# These are advertised asking rents for two specific units, not confirmed
+# lease rates or representative rents for the entire development.
+# Listing details were inspected on 9 December 2026. Listings may change
+# or be removed. 
+
+clarington_gardens_listings <- tibble(
+  geography = "Clarington",
+  
+  property = "Clarington Gardens",
+  
+  address = "1687 Durham Regional Highway 2, Courtice",
+  
+  unit = c("410", "207"),
+  
+  bedrooms = c(1, 2),
+  
+  # Approximate floor areas stated in the listing descriptions.
+  area_sq_ft = c(576, 741),
+  
+  asking_rent_monthly = c(2150, 2450),
+  
+  utilities = "Additional; individual utilities and cost not specified",
+  
+  parking_monthly_if_used = 30,
+  
+  observed_date = as.Date("2026-12-09"),
+  
+  listing_id = c("E14123780", "E14124030"),
+  
+  source_url = c(
+    paste0(
+      "https://www.realtor.ca/real-estate/30451915/",
+      "410-1687-durham-regional-hwy-2-clarington-courtice"
+    ),
+    paste0(
+      "https://ontario.onepercentrealty.com/properties/",
+      "1575662582/Clarington_(Courtice)-",
+      "207_-_1687_DURHAM_REGIONAL_HWY_2"
+    )
+  )
+)
+
+stopifnot(
+  nrow(clarington_gardens_listings) == 2,
+  !anyDuplicated(clarington_gardens_listings$listing_id),
+  all(clarington_gardens_listings$asking_rent_monthly > 0),
+  all(clarington_gardens_listings$bedrooms > 0)
+)
+
+print(clarington_gardens_listings, width = Inf)
+
+write_csv(
+  clarington_gardens_listings,
+  file.path(
+    scenario_output_dir,
+    "clarington_gardens_listing_benchmarks.csv"
+  )
+)
+
+
+# Utility amounts are illustrative assumptions, not observed bills.
+# The $0 case is a rent-only lower bound; utilities are not assumed free.
+
+# Parking is excluded from this initial screen because it is optional
+# and subject to availability. Other applicable costs are also excluded.
+
+utility_assumptions <- tibble(
+  utility_case = c(
+    "Rent only: no utility amount added",
+    "Illustrative utilities: $100",
+    "Illustrative utilities: $200"
+  ),
+  
+  resident_utilities_monthly = c(0, 100, 200)
+)
+
+stopifnot(
+  !anyNA(utility_assumptions$resident_utilities_monthly),
+  all(utility_assumptions$resident_utilities_monthly >= 0)
+)
+
+# Creating every combination of listing and utility assumption.
+# `merge()` with by = NULL creates the combinations; converting back
+# to a tibble makes the results easier to inspect with width = Inf.
+
+clarington_gardens_affordability <- merge(
+  clarington_gardens_listings,
+  utility_assumptions,
+  by = NULL
+  ) |>
+  as_tibble() |>
+  mutate(
+    shelter_cost_share = 0.30,
+    
+    # This excludes optional parking and any other separately paid costs.
+    monthly_rent_and_assumed_utilities =
+      asking_rent_monthly + resident_utilities_monthly,
+    
+    required_annual_before_tax_income =
+      monthly_rent_and_assumed_utilities * 12 / shelter_cost_share
+  ) |>
+  arrange(bedrooms, resident_utilities_monthly)
+
+stopifnot(
+  nrow(clarington_gardens_affordability) ==
+    nrow(clarington_gardens_listings) *
+    nrow(utility_assumptions),
+  
+  all(clarington_gardens_affordability$
+      required_annual_before_tax_income > 0)
+  )
+
+# Printing the key columns first.
+clarington_gardens_affordability |>
+  select(
+    unit,
+    bedrooms,
+    asking_rent_monthly,
+    utility_case,
+    resident_utilities_monthly,
+    monthly_rent_and_assumed_utilities,
+    required_annual_before_tax_income
+  ) |>
+  print(width = Inf)
+
+# Exporting the complete table, including sources and assumptions.
+write_csv(
+  clarington_gardens_affordability,
+  file.path(
+    scenario_output_dir,
+    "clarington_gardens_affordability_screen.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 13. Adjusting historical income benchmarks using Ontario CPI
+# ---------------------------------------------------------------------------
+
+# Source: Statistics Canada, Table 18-10-0004-01.
+# Ontario all-items CPI, monthly, not seasonally adjusted.
+
+# The 2020 annual-average index is calculated from the 12 monthly values.
+# October 2026 is the latest month in the downloaded file.
+
+# This is a purchasing-power adjustment, not an estimate of actual
+# Clarington household income in 2026.
+
+cpi_path <- file.path(
+  "raw_data",
+  "statscan_cpi_monthly_jan2020_to_latest_available_month_1810000401-eng.csv"
+)
+
+stopifnot(file.exists(cpi_path))
+
+# The downloaded CSV is a formatted table:
+# - the column headings begin after the first nine lines;
+# - the first data row gives the index base;
+# - the second data row contains the all-items series.
+
+# Windows-1252 is specified because of characters in the downloaded
+# Statistics Canada file.
+
+cpi_extract <- read_csv(
+  cpi_path,
+  skip = 9,
+  n_max = 2,
+  locale = locale(encoding = "Windows-1252"),
+  show_col_types = FALSE
+)
+
+# Confirming that the selected row is the all-items series.
+stopifnot(
+  nrow(cpi_extract) == 2,
+  cpi_extract[[1]][2] == "All-items"
+)
+
+# Selecting the 12 month columns from 2020.
+cpi_2020_columns <- grep(
+  " 2020$",
+  names(cpi_extract),
+  value = TRUE
+)
+
+stopifnot(
+  length(cpi_2020_columns) == 12,
+  "October 2026" %in% names(cpi_extract)
+)
+
+cpi_2020_values <- as.numeric(
+  unlist(cpi_extract[2, cpi_2020_columns])
+)
+
+cpi_2020_average <- mean(cpi_2020_values)
+
+cpi_october_2026 <- as.numeric(
+  cpi_extract[["October 2026"]][2]
+)
+
+stopifnot(
+  !anyNA(cpi_2020_values),
+  !is.na(cpi_october_2026),
+  cpi_2020_average > 0,
+  cpi_october_2026 > 0
+)
+
+cpi_adjustment_factor <-
+  cpi_october_2026 / cpi_2020_average
+
+# Applying the same price adjustment to each historical income benchmark.
+clarington_income_cpi_adjusted <-
+  clarington_income_benchmarks |>
+  mutate(
+    cpi_geography = "Ontario",
+    cpi_series = "All-items, not seasonally adjusted",
+    cpi_base_period = "2020 annual average",
+    cpi_comparison_period = "October 2026",
+    
+    cpi_2020_average = cpi_2020_average,
+    cpi_october_2026 = cpi_october_2026,
+    cpi_adjustment_factor = cpi_adjustment_factor,
+    
+    income_in_october_2026_dollars =
+      annual_income * cpi_adjustment_factor,
+    
+    monthly_shelter_threshold_in_october_2026_dollars =
+      income_in_october_2026_dollars * 0.30 / 12
+  )
+
+print(clarington_income_cpi_adjusted, width = Inf)
+
+write_csv(
+  clarington_income_cpi_adjusted,
+  file.path(
+    scenario_output_dir,
+    "clarington_income_cpi_adjusted_october_2026.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 14. Comparing Clarington Gardens advertised starting rents
+# ---------------------------------------------------------------------------
+
+# The property-management listing advertises starting rents for one- and
+# two-bedroom units. These are building-level starting prices, not verified
+# rents for specific units or confirmed lease rates.
+
+# Source inspected: 10 December 2026.
+# Utilities are additional; their amounts are not specified.
+
+# Source:
+# https://genedco.managebuilding.com/Resident/public/rentals/154221
+
+clarington_gardens_starting_rents <- tibble(
+  geography = "Clarington",
+  
+  property = "Clarington Gardens",
+  
+  observation_type = "Advertised starting rent",
+  
+  bedrooms = c(1, 2),
+  
+  area_min_sq_ft = c(549, 740),
+  area_max_sq_ft = c(640, 840),
+  
+  monthly_starting_rent = c(2140, 2190),
+  
+  utilities = "Additional; amount not specified",
+  
+  observed_date = as.Date("2026-12-10"),
+  
+  source_url = paste0(
+    "https://genedco.managebuilding.com/",
+    "Resident/public/rentals/154221"
+  )
+)
+
+stopifnot(
+  nrow(clarington_gardens_starting_rents) == 2,
+  !anyDuplicated(clarington_gardens_starting_rents$bedrooms),
+  all(clarington_gardens_starting_rents$monthly_starting_rent > 0)
+)
+
+print(clarington_gardens_starting_rents, width = Inf)
+
+write_csv(
+  clarington_gardens_starting_rents,
+  file.path(
+    scenario_output_dir,
+    "clarington_gardens_starting_rents.csv"
+  )
+)
+
+
+# Applying the same illustrative utility assumptions used in Step 12.
+# The $0 case is rent only; it does not mean utilities are free.
+# Optional parking and other separately paid costs are excluded.
+
+starting_rent_affordability <- merge(
+  clarington_gardens_starting_rents,
+  utility_assumptions,
+  by = NULL
+) |>
+  as_tibble() |>
+  mutate(
+    shelter_cost_share = 0.30,
+    
+    monthly_rent_and_assumed_utilities =
+      monthly_starting_rent + resident_utilities_monthly,
+    
+    required_annual_before_tax_income =
+      monthly_rent_and_assumed_utilities * 12 / shelter_cost_share
+  ) |>
+  arrange(bedrooms, resident_utilities_monthly)
+
+stopifnot(
+  nrow(starting_rent_affordability) ==
+    nrow(clarington_gardens_starting_rents) *
+    nrow(utility_assumptions),
+  
+  all(
+    starting_rent_affordability$
+      required_annual_before_tax_income > 0
+  )
+)
+
+starting_rent_affordability |>
+  select(
+    bedrooms,
+    monthly_starting_rent,
+    utility_case,
+    resident_utilities_monthly,
+    monthly_rent_and_assumed_utilities,
+    required_annual_before_tax_income
+  ) |>
+  print(width = Inf)
+
+write_csv(
+  starting_rent_affordability,
+  file.path(
+    scenario_output_dir,
+    "clarington_gardens_starting_rent_affordability.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 15. Illustrative operating income and development-cost sensitivity
+# ---------------------------------------------------------------------------
+
+# Hypothetical project assumptions, expressed in 2026 dollars.
+# This is not a reconstruction or valuation of Clarington Gardens.
+
+# The advertised starting rents are used as provisional inputs.
+# Unit mix, vacancy, expense ratios and yield thresholds are illustrative
+# assumptions, not observed project results.
+
+project_units <- tibble(
+  bedrooms = c(1, 2),
+  
+  number_of_units = c(30, 15)
+  ) |>
+  left_join(
+    clarington_gardens_starting_rents |>
+      select(bedrooms, monthly_starting_rent),
+    by = "bedrooms"
+  ) |>
+  mutate(
+    potential_annual_rent =
+      number_of_units * monthly_starting_rent * 12
+  )
+
+stopifnot(
+  nrow(project_units) == 2,
+  !anyNA(project_units$monthly_starting_rent),
+  all(project_units$number_of_units > 0),
+  sum(project_units$number_of_units) == 45
+)
+
+print(project_units, width = Inf)
+
+potential_annual_rent <- sum(
+  project_units$potential_annual_rent
+)
+
+
+# Assumption grid.
+
+# Vacancy includes an illustrative allowance for vacant units and
+# uncollected rent. Operating expenses are expressed as a percentage
+# of effective rental income.
+
+# No other income is assumed. Debt service, income taxes, capital
+# expenditures and development profit are not included in NOI.
+
+economic_assumptions <- expand.grid(
+  vacancy_and_collection_loss = c(0.05, 0.10),
+  
+  operating_expense_ratio = c(0.35, 0.45),
+  
+  target_yield_on_cost = c(0.05, 0.06, 0.07)
+) |>
+  as_tibble()
+
+stopifnot(
+  all(economic_assumptions$vacancy_and_collection_loss >= 0),
+  all(economic_assumptions$vacancy_and_collection_loss < 1),
+  
+  all(economic_assumptions$operating_expense_ratio >= 0),
+  all(economic_assumptions$operating_expense_ratio < 1),
+  
+  all(economic_assumptions$target_yield_on_cost > 0)
+)
+
+
+# Calculating stabilized rental income and NOI, then the total project cost
+# that would produce each selected yield.
+
+# The calculated cost is a sensitivity threshold. It is not an estimate
+# of the cost to build, an appraisal, or a funding commitment.
+
+development_cost_sensitivity <- economic_assumptions |>
+  mutate(
+    price_basis = "2026 nominal dollars",
+    
+    total_units = sum(project_units$number_of_units),
+    
+    potential_annual_rent = potential_annual_rent,
+    
+    effective_annual_rental_income =
+      potential_annual_rent *
+      (1 - vacancy_and_collection_loss),
+    
+    estimated_operating_expenses =
+      effective_annual_rental_income *
+      operating_expense_ratio,
+    
+    estimated_stabilized_noi =
+      effective_annual_rental_income -
+      estimated_operating_expenses,
+    
+    cost_at_target_yield =
+      estimated_stabilized_noi /
+      target_yield_on_cost,
+    
+    cost_per_unit_at_target_yield =
+      cost_at_target_yield / total_units
+  ) |>
+  arrange(
+    vacancy_and_collection_loss,
+    operating_expense_ratio,
+    target_yield_on_cost
+  )
+
+stopifnot(
+  nrow(development_cost_sensitivity) == 12,
+  
+  all(development_cost_sensitivity$estimated_stabilized_noi > 0),
+  
+  all(development_cost_sensitivity$cost_at_target_yield > 0)
+)
+
+print(development_cost_sensitivity, n = Inf, width = Inf)
+
+
+# Exporting both the unit-level inputs and sensitivity results.
+
+write_csv(
+  project_units,
+  file.path(
+    scenario_output_dir,
+    "illustrative_project_unit_mix_and_rents.csv"
+  )
+)
+
+write_csv(
+  development_cost_sensitivity,
+  file.path(
+    scenario_output_dir,
+    "illustrative_development_cost_sensitivity.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 16. Preliminary building-area and hard-cost sensitivity
+# ---------------------------------------------------------------------------
+
+# Suite areas use the midpoints of the Clarington Gardens advertised ranges.
+# The hypothetical project is not a reconstruction of that development.
+
+# Efficiency ratios are illustrative assumptions.
+
+# The $245-$390/sq. ft. GTA apartment hard-cost range is provisional:
+# verifying the category, measurement basis and exclusions against the
+# downloaded 2026 Altus guide before final reporting.
+
+suite_area_assumptions <- clarington_gardens_starting_rents |>
+  transmute(
+    bedrooms,
+    
+    assumed_suite_area_sq_ft =
+      (area_min_sq_ft + area_max_sq_ft) / 2
+  )
+
+project_area_inputs <- project_units |>
+  left_join(suite_area_assumptions, by = "bedrooms") |>
+  mutate(
+    total_suite_area_sq_ft =
+      number_of_units * assumed_suite_area_sq_ft
+  )
+
+stopifnot(
+  nrow(project_area_inputs) == 2,
+  !anyNA(project_area_inputs$assumed_suite_area_sq_ft),
+  all(project_area_inputs$assumed_suite_area_sq_ft > 0)
+)
+
+total_suite_area <- sum(
+  project_area_inputs$total_suite_area_sq_ft
+)
+
+
+# Testing three assumed building efficiencies and two provisional hard-cost 
+# rates.
+area_cost_assumptions <- expand.grid(
+  assumed_suite_to_building_area = c(0.75, 0.80, 0.85),
+  
+  hard_cost_per_sq_ft = c(245, 390)
+) |>
+  as_tibble()
+
+hard_cost_sensitivity <- area_cost_assumptions |>
+  mutate(
+    price_basis = "2026 nominal dollars",
+    
+    total_suite_area_sq_ft = total_suite_area,
+    
+    assumed_building_area_sq_ft =
+      total_suite_area_sq_ft /
+      assumed_suite_to_building_area,
+    
+    estimated_hard_cost =
+      assumed_building_area_sq_ft *
+      hard_cost_per_sq_ft,
+    
+    estimated_hard_cost_per_unit =
+      estimated_hard_cost /
+      sum(project_units$number_of_units)
+  ) |>
+  arrange(
+    assumed_suite_to_building_area,
+    hard_cost_per_sq_ft
+  )
+
+stopifnot(
+  nrow(hard_cost_sensitivity) == 6,
+  
+  all(hard_cost_sensitivity$assumed_suite_to_building_area > 0),
+  all(hard_cost_sensitivity$assumed_suite_to_building_area <= 1),
+  
+  all(hard_cost_sensitivity$estimated_hard_cost > 0)
+)
+
+print(project_area_inputs, width = Inf)
+print(hard_cost_sensitivity, n = Inf, width = Inf)
+
+
+# Comparing hard cost alone with the Step 15 total-cost thresholds.
+# The difference is the amount remaining for all costs outside the
+# provisional hard-cost benchmark. It is not development profit.
+
+hard_cost_comparison <- merge(
+  development_cost_sensitivity,
+  hard_cost_sensitivity |>
+    select(
+      assumed_suite_to_building_area,
+      hard_cost_per_sq_ft,
+      assumed_building_area_sq_ft,
+      estimated_hard_cost
+    ),
+  by = NULL
+) |>
+  as_tibble() |>
+  mutate(
+    amount_remaining_for_other_costs =
+      cost_at_target_yield - estimated_hard_cost
+  ) |>
+  arrange(
+    vacancy_and_collection_loss,
+    operating_expense_ratio,
+    target_yield_on_cost,
+    assumed_suite_to_building_area,
+    hard_cost_per_sq_ft
+  )
+
+stopifnot(
+  nrow(hard_cost_comparison) ==
+    nrow(development_cost_sensitivity) *
+    nrow(hard_cost_sensitivity)
+)
+
+write_csv(
+  project_area_inputs,
+  file.path(
+    scenario_output_dir,
+    "illustrative_project_area_inputs.csv"
+  )
+)
+
+write_csv(
+  hard_cost_sensitivity,
+  file.path(
+    scenario_output_dir,
+    "illustrative_hard_cost_sensitivity.csv"
+  )
+)
+
+write_csv(
+  hard_cost_comparison,
+  file.path(
+    scenario_output_dir,
+    "illustrative_hard_cost_comparison.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 17. Indicative municipal development-charge allowance
+# ---------------------------------------------------------------------------
+
+# Clarington's development-charge background study reports the following
+# apartment rates supporting municipal By-law 2025-070.
+
+# These are used as an illustrative allowance only. The operative rates,
+# calculation date, project eligibility and any reductions or deferrals
+# must be verified before presenting a project budget.
+
+# Regional, education and other charges are not included here.
+
+municipal_dc_assumptions <- tibble(
+  bedrooms = c(1, 2),
+  
+  municipal_dc_per_unit = c(14184, 20388),
+  
+  rate_description = c(
+    "Apartment: one bedroom or smaller",
+    "Apartment: two bedrooms or larger"
+  ),
+  
+  source = paste(
+    "Municipality of Clarington development-charge",
+    "background study, amended apartment rates"
+  )
+)
+
+municipal_dc_detail <- project_units |>
+  select(bedrooms, number_of_units) |>
+  left_join(
+    municipal_dc_assumptions,
+    by = "bedrooms"
+  ) |>
+  mutate(
+    indicative_municipal_dc =
+      number_of_units * municipal_dc_per_unit
+  )
+
+stopifnot(
+  nrow(municipal_dc_detail) == 2,
+  !anyNA(municipal_dc_detail$municipal_dc_per_unit),
+  all(municipal_dc_detail$indicative_municipal_dc >= 0)
+)
+
+total_indicative_municipal_dc <- sum(
+  municipal_dc_detail$indicative_municipal_dc
+)
+
+print(municipal_dc_detail, width = Inf)
+
+# Subtracting the indicative municipal allowance from each existing
+# hard-cost comparison.
+
+# The remainder is the amount available for all other costs whilst
+# meeting the selected yield-on-cost threshold. It is NOT profit and
+# is NOT a complete feasibility assessment.
+
+cost_comparison_with_municipal_dc <- hard_cost_comparison |>
+  mutate(
+    indicative_municipal_dc = total_indicative_municipal_dc,
+    
+    amount_remaining_after_hard_cost_and_municipal_dc =
+      cost_at_target_yield -
+      estimated_hard_cost -
+      indicative_municipal_dc
+  )
+
+stopifnot(
+  nrow(cost_comparison_with_municipal_dc) ==
+    nrow(hard_cost_comparison)
+)
+
+write_csv(
+  municipal_dc_detail,
+  file.path(
+    scenario_output_dir,
+    "illustrative_municipal_dc_allowance.csv"
+  )
+)
+
+write_csv(
+  cost_comparison_with_municipal_dc,
+  file.path(
+    scenario_output_dir,
+    "illustrative_cost_comparison_with_municipal_dc.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 18. Indicative Durham regional development-charge allowance
+# ---------------------------------------------------------------------------
+
+# Durham Region, region-wide development-charge schedule,
+# current as of July 1, 2026, p. 2.
+
+# Assumptions:
+# - The hypothetical project is a serviced Courtice apartment building.
+# - The schedule's water and sanitary components apply.
+# - Published total rates are used without applying unverified
+#   reductions, exemptions or deferrals.
+
+# These figures are an indicative scenario, not a determination of
+# charges payable. Education charges and other fees are excluded.
+
+regional_dc_assumptions <- tibble(
+  bedrooms = c(1, 2),
+  
+  regional_dc_per_unit = c(27224, 44320),
+  
+  rate_description = c(
+    "Apartment: one bedroom or smaller",
+    "Apartment: two bedrooms or larger"
+  ),
+  
+  rate_date = as.Date("2026-07-01"),
+  
+  source = paste(
+    "Durham Region, region-wide development-charge",
+    "information, July 1, 2026, p. 2"
+  )
+)
+
+regional_dc_detail <- project_units |>
+  select(bedrooms, number_of_units) |>
+  left_join(
+    regional_dc_assumptions,
+    by = "bedrooms"
+  ) |>
+  mutate(
+    indicative_regional_dc =
+      number_of_units * regional_dc_per_unit
+  )
+
+stopifnot(
+  nrow(regional_dc_detail) == 2,
+  !anyNA(regional_dc_detail$regional_dc_per_unit),
+  all(regional_dc_detail$indicative_regional_dc >= 0)
+)
+
+total_indicative_regional_dc <- sum(
+  regional_dc_detail$indicative_regional_dc
+)
+
+print(regional_dc_detail, width = Inf)
+
+# Sanity check for the currently assumed 30/15 unit mix.
+stopifnot(
+  total_indicative_regional_dc == 1481520
+)
+
+
+# Adding the regional allowance to the existing cost comparison.
+
+# The remaining amount must cover land, parking, site works, education
+# charges, professional fees, financing, contingency and all other
+# costs outside the hard-cost estimate and the two allowances.
+
+# It is not profit and does not establish financial viability.
+
+cost_comparison_with_regional_dc <-
+  cost_comparison_with_municipal_dc |>
+  mutate(
+    indicative_regional_dc =
+      total_indicative_regional_dc,
+    
+    combined_indicative_municipal_and_regional_dc =
+      indicative_municipal_dc +
+      indicative_regional_dc,
+    
+    amount_remaining_after_hard_cost_and_dc =
+      cost_at_target_yield -
+      estimated_hard_cost -
+      combined_indicative_municipal_and_regional_dc
+  )
+
+stopifnot(
+  nrow(cost_comparison_with_regional_dc) ==
+    nrow(cost_comparison_with_municipal_dc)
+)
+
+# Inspecting the case discussed in the notes.
+cost_comparison_with_regional_dc |>
+  filter(
+    vacancy_and_collection_loss == 0.05,
+    operating_expense_ratio == 0.35,
+    target_yield_on_cost == 0.06,
+    assumed_suite_to_building_area == 0.80
+  ) |>
+  select(
+    hard_cost_per_sq_ft,
+    cost_at_target_yield,
+    estimated_hard_cost,
+    indicative_municipal_dc,
+    indicative_regional_dc,
+    amount_remaining_after_hard_cost_and_dc
+  ) |>
+  print(width = Inf)
+
+
+write_csv(
+  regional_dc_detail,
+  file.path(
+    scenario_output_dir,
+    "illustrative_regional_dc_allowance.csv"
+  )
+)
+
+write_csv(
+  cost_comparison_with_regional_dc,
+  file.path(
+    scenario_output_dir,
+    "illustrative_cost_comparison_with_regional_dc.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 19. Illustrative all-in cost, required rent and financing sensitivities
+# ---------------------------------------------------------------------------
+
+# Static 2026-dollar screen.
+
+# These allowances are illustrative, not project-specific quotes.
+# The hard-cost range remains provisional pending verification against
+# the original Altus guide. Development-charge applicability and
+# potential reductions or deferrals remain unverified.
+
+# The construction-financing allowance is included in total cost below.
+# It is not derived from the permanent-loan assumptions.
+
+land_allowance <- 2000000
+
+soft_cost_ratio <- 0.20
+contingency_ratio <- 0.05
+construction_financing_allowance_ratio <- 0.05
+
+assumed_loan_to_cost <- 0.65
+amortization_years <- 30
+
+# Selecting the 80% building-efficiency cases from Step 16.
+# Retaining both provisional hard-cost inputs.
+
+cost_inputs <- hard_cost_sensitivity |>
+  filter(assumed_suite_to_building_area == 0.80) |>
+  mutate(
+    land_allowance = land_allowance,
+    
+    soft_cost_allowance =
+      estimated_hard_cost * soft_cost_ratio,
+    
+    contingency_allowance =
+      estimated_hard_cost * contingency_ratio,
+    
+    construction_financing_allowance =
+      estimated_hard_cost *
+      construction_financing_allowance_ratio,
+    
+    municipal_dc = total_indicative_municipal_dc,
+    
+    regional_dc = total_indicative_regional_dc,
+    
+    # Education charges and other site-specific costs are not separately
+    # estimated. The allowances may not cover them.
+    illustrative_total_cost =
+      estimated_hard_cost +
+      land_allowance +
+      soft_cost_allowance +
+      contingency_allowance +
+      construction_financing_allowance +
+      municipal_dc +
+      regional_dc
+  )
+
+stopifnot(
+  nrow(cost_inputs) == 2,
+  all(cost_inputs$illustrative_total_cost > 0),
+  all(cost_inputs$estimated_hard_cost > 0)
+)
+
+print(cost_inputs, width = Inf)
+
+
+# Reading the previously downloaded Government of Canada benchmark yields.
+# The file contains metadata before the observations header.
+
+bond_path <- file.path(
+  "raw_data",
+  "boc_bond_yields_2y_5y_10y_daily-2019-12-26-ed-2026-12-09.csv"
+)
+
+stopifnot(file.exists(bond_path))
+
+bond_yields <- read_csv(
+  bond_path,
+  skip = 18,
+  show_col_types = FALSE
+)
+
+# Fixing the observation date for reproducibility. The downloaded file's
+# latest observation is December 8, 2026.
+benchmark_date <- as.Date("2026-12-08")
+
+benchmark_row <- bond_yields |>
+  filter(as.Date(date) == benchmark_date)
+
+stopifnot(
+  nrow(benchmark_row) == 1,
+  "BD.CDN.5YR.DQ.YLD" %in% names(benchmark_row),
+  !is.na(benchmark_row[["BD.CDN.5YR.DQ.YLD"]])
+)
+
+# The source reports yields in percent; converting to decimal.
+five_year_benchmark <-
+  benchmark_row[["BD.CDN.5YR.DQ.YLD"]] / 100
+
+
+# Illustrative stabilized permanent-loan spreads above the government
+# benchmark. These are assumptions, not lender quotes.
+
+financing_assumptions <- tibble(
+  benchmark_date = benchmark_date,
+  
+  five_year_government_yield = five_year_benchmark,
+  
+  assumed_lender_spread = c(0.015, 0.025, 0.035)
+) |>
+  mutate(
+    assumed_annual_loan_rate =
+      five_year_government_yield + assumed_lender_spread
+  )
+
+stopifnot(
+  all(financing_assumptions$assumed_annual_loan_rate > 0),
+  assumed_loan_to_cost > 0,
+  assumed_loan_to_cost < 1,
+  amortization_years > 0
+)
+
+
+# Using the existing operating assumptions and the 6% yield-on-cost
+# threshold. Vacancy and expense assumptions remain sensitivities.
+
+# `merge(..., by = NULL)` creates the combinations of assumptions.
+
+operating_cases <- economic_assumptions |>
+  filter(target_yield_on_cost == 0.06)
+
+economics_sensitivity <- merge(
+  cost_inputs,
+  operating_cases,
+  by = NULL
+) |>
+  as_tibble()
+
+economics_sensitivity <- merge(
+  economics_sensitivity,
+  financing_assumptions,
+  by = NULL
+) |>
+  as_tibble() |>
+  mutate(
+    potential_annual_rent = potential_annual_rent,
+    
+    effective_annual_rental_income =
+      potential_annual_rent *
+      (1 - vacancy_and_collection_loss),
+    
+    estimated_stabilized_noi =
+      effective_annual_rental_income *
+      (1 - operating_expense_ratio),
+    
+    # Unlevered stabilized yield on illustrative total cost.
+    yield_on_cost =
+      estimated_stabilized_noi / illustrative_total_cost,
+    
+    # Proportional increase/decrease in both starting rents required
+    # to reach the selected yield, holding the unit mix and all other
+    # operating assumptions fixed.
+    required_rent_multiplier =
+      (target_yield_on_cost * illustrative_total_cost) /
+      estimated_stabilized_noi,
+    
+    required_one_bedroom_monthly_rent =
+      project_units$monthly_starting_rent[
+        match(1, project_units$bedrooms)
+      ] * required_rent_multiplier,
+    
+    required_two_bedroom_monthly_rent =
+      project_units$monthly_starting_rent[
+        match(2, project_units$bedrooms)
+      ] * required_rent_multiplier,
+    
+    # Illustrative permanent loan at stabilization.
+    assumed_loan_amount =
+      illustrative_total_cost * assumed_loan_to_cost,
+    
+    assumed_equity_before_other_adjustments =
+      illustrative_total_cost - assumed_loan_amount,
+    
+    monthly_interest_rate =
+      assumed_annual_loan_rate / 12,
+    
+    number_of_monthly_payments =
+      amortization_years * 12,
+    
+    # Monthly-payment convention: annual rate divided by 12.
+    monthly_debt_service =
+      assumed_loan_amount *
+      monthly_interest_rate /
+      (1 - (1 + monthly_interest_rate)^(-number_of_monthly_payments)),
+    
+    annual_debt_service =
+      monthly_debt_service * 12,
+    
+    debt_service_coverage_ratio =
+      estimated_stabilized_noi / annual_debt_service,
+    
+    annual_cash_flow_after_debt_service =
+      estimated_stabilized_noi - annual_debt_service
+  ) |>
+  arrange(
+    hard_cost_per_sq_ft,
+    vacancy_and_collection_loss,
+    operating_expense_ratio,
+    assumed_lender_spread
+  )
+
+stopifnot(
+  nrow(economics_sensitivity) ==
+    nrow(cost_inputs) *
+    nrow(operating_cases) *
+    nrow(financing_assumptions),
+  
+  all(is.finite(economics_sensitivity$yield_on_cost)),
+  all(is.finite(economics_sensitivity$debt_service_coverage_ratio)),
+  all(economics_sensitivity$annual_debt_service > 0)
+)
+
+# Printing a compact selection. The CSV retains the full assumptions.
+economics_sensitivity |>
+  select(
+    hard_cost_per_sq_ft,
+    vacancy_and_collection_loss,
+    operating_expense_ratio,
+    assumed_lender_spread,
+    illustrative_total_cost,
+    estimated_stabilized_noi,
+    yield_on_cost,
+    required_one_bedroom_monthly_rent,
+    required_two_bedroom_monthly_rent,
+    assumed_annual_loan_rate,
+    debt_service_coverage_ratio
+  ) |>
+  print(n = Inf, width = Inf)
+
+
+write_csv(
+  cost_inputs,
+  file.path(
+    scenario_output_dir,
+    "illustrative_all_in_cost_inputs.csv"
+  )
+)
+
+write_csv(
+  financing_assumptions,
+  file.path(
+    scenario_output_dir,
+    "illustrative_financing_assumptions.csv"
+  )
+)
+
+write_csv(
+  economics_sensitivity,
+  file.path(
+    scenario_output_dir,
+    "illustrative_economics_and_financing_sensitivity.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 20. Updated development-charge and rental-reduction sensitivity
+# ---------------------------------------------------------------------------
+
+# Clarington municipal rates: July 1, 2026 to June 30, 2027.
+# Durham regional rates: July 1, 2026 schedule, including water and sewer.
+
+# Rental-reduction case:
+# - 15% for qualifying one-bedroom-or-smaller rental units.
+# - 20% for qualifying two-bedroom rental units.
+
+# Applicability, rate-freezing dates, exemptions, deferrals and other
+# project-specific rules are not verified. Education charges and other
+# applicable charges remain outside this calculation.
+
+updated_dc_rates <- tibble(
+  bedrooms = c(1, 2),
+  
+  municipal_dc_per_unit_2026 = c(14596, 20980),
+  
+  regional_dc_per_unit_2026 = c(27224, 44320),
+  
+  assumed_rental_reduction = c(0.15, 0.20)
+)
+
+updated_dc_detail <- project_units |>
+  select(bedrooms, number_of_units) |>
+  left_join(updated_dc_rates, by = "bedrooms") |>
+  mutate(
+    combined_rate_per_unit =
+      municipal_dc_per_unit_2026 +
+      regional_dc_per_unit_2026,
+    
+    undiscounted_charge =
+      number_of_units * combined_rate_per_unit,
+    
+    # Conditional scenario: assumes the stated reductions apply to
+    # both included charges for each unit category.
+    conditional_discounted_charge =
+      undiscounted_charge *
+      (1 - assumed_rental_reduction)
+  )
+
+stopifnot(
+  nrow(updated_dc_detail) == 2,
+  !anyNA(updated_dc_detail$combined_rate_per_unit),
+  all(updated_dc_detail$assumed_rental_reduction >= 0),
+  all(updated_dc_detail$assumed_rental_reduction < 1)
+)
+
+updated_undiscounted_dc <- sum(
+  updated_dc_detail$undiscounted_charge
+)
+
+conditional_discounted_dc <- sum(
+  updated_dc_detail$conditional_discounted_charge
+)
+
+print(updated_dc_detail, width = Inf)
+
+stopifnot(
+  updated_undiscounted_dc == 2234100,
+  conditional_discounted_dc == 1850010
+)
+
+
+# Replacing only the old municipal and regional charge allowances in each
+# Step 19 scenario. All other assumptions remain unchanged.
+
+dc_cases <- tibble(
+  dc_scenario = c(
+    "Updated published rates; no rental reduction",
+    "Updated rates; conditional rental reductions"
+  ),
+  
+  scenario_municipal_and_regional_dc = c(
+    updated_undiscounted_dc,
+    conditional_discounted_dc
+  )
+)
+
+updated_economics_sensitivity <- merge(
+  economics_sensitivity,
+  dc_cases,
+  by = NULL
+) |>
+  as_tibble() |>
+  mutate(
+    revised_total_cost =
+      illustrative_total_cost -
+      municipal_dc -
+      regional_dc +
+      scenario_municipal_and_regional_dc,
+    
+    revised_yield_on_cost =
+      estimated_stabilized_noi / revised_total_cost,
+    
+    revised_required_rent_multiplier =
+      (target_yield_on_cost * revised_total_cost) /
+      estimated_stabilized_noi,
+    
+    revised_required_one_bedroom_rent =
+      project_units$monthly_starting_rent[
+        match(1, project_units$bedrooms)
+      ] * revised_required_rent_multiplier,
+    
+    revised_required_two_bedroom_rent =
+      project_units$monthly_starting_rent[
+        match(2, project_units$bedrooms)
+      ] * revised_required_rent_multiplier,
+    
+    revised_assumed_loan_amount =
+      revised_total_cost * assumed_loan_to_cost,
+    
+    revised_monthly_debt_service =
+      revised_assumed_loan_amount *
+      monthly_interest_rate /
+      (1 - (1 + monthly_interest_rate)^(-number_of_monthly_payments)),
+    
+    revised_annual_debt_service =
+      revised_monthly_debt_service * 12,
+    
+    revised_debt_service_coverage =
+      estimated_stabilized_noi / revised_annual_debt_service
+  ) |>
+  arrange(
+    hard_cost_per_sq_ft,
+    vacancy_and_collection_loss,
+    operating_expense_ratio,
+    assumed_lender_spread,
+    dc_scenario
+  )
+
+stopifnot(
+  nrow(updated_economics_sensitivity) ==
+    nrow(economics_sensitivity) * nrow(dc_cases),
+  
+  all(updated_economics_sensitivity$revised_total_cost > 0),
+  
+  all(is.finite(
+    updated_economics_sensitivity$revised_debt_service_coverage
+  ))
+)
+
+# Printing a focused comparison using the previously discussed operating
+# and financing assumptions.
+
+updated_economics_sensitivity |>
+  filter(
+    vacancy_and_collection_loss == 0.05,
+    operating_expense_ratio == 0.35,
+    assumed_lender_spread == 0.025
+  ) |>
+  select(
+    hard_cost_per_sq_ft,
+    dc_scenario,
+    scenario_municipal_and_regional_dc,
+    revised_total_cost,
+    revised_yield_on_cost,
+    revised_required_one_bedroom_rent,
+    revised_required_two_bedroom_rent,
+    revised_debt_service_coverage
+  ) |>
+  print(n = Inf, width = Inf)
+
+write_csv(
+  updated_dc_detail,
+  file.path(
+    scenario_output_dir,
+    "updated_development_charge_detail.csv"
+  )
+)
+
+write_csv(
+  updated_economics_sensitivity,
+  file.path(
+    scenario_output_dir,
+    "updated_dc_economics_sensitivity.csv"
+  )
+)
+
+# ---------------------------------------------------------------------------
+# 21. Rent hurdle: hard costs and development-charge sensitivity
+# ---------------------------------------------------------------------------
+
+# Holding the previously discussed operating and financing assumptions fixed:
+# - 5% vacancy and collection loss
+# - 35% operating-expense ratio
+# - 6% target yield on cost
+# - 2.5 percentage-point assumed lender spread
+
+# The lender spread does not affect the unlevered required-rent calculation;
+# selecting one spread prevents duplicate rows in the figure.
+
+rent_hurdle_cases <- updated_economics_sensitivity |>
+  filter(
+    vacancy_and_collection_loss == 0.05,
+    operating_expense_ratio == 0.35,
+    target_yield_on_cost == 0.06,
+    assumed_lender_spread == 0.025
+  )
+
+stopifnot(nrow(rent_hurdle_cases) == 4)
+
+# Converting the two required-rent columns into a plotting table.
+
+one_bedroom_hurdles <- rent_hurdle_cases |>
+  transmute(
+    unit_type = "1 bedroom",
+    hard_cost_per_sq_ft,
+    dc_scenario,
+    required_monthly_rent =
+      revised_required_one_bedroom_rent
+  )
+
+two_bedroom_hurdles <- rent_hurdle_cases |>
+  transmute(
+    unit_type = "2 bedrooms",
+    hard_cost_per_sq_ft,
+    dc_scenario,
+    required_monthly_rent =
+      revised_required_two_bedroom_rent
+  )
+
+rent_hurdle_plot_data <- bind_rows(
+  one_bedroom_hurdles,
+  two_bedroom_hurdles
+) |>
+  mutate(
+    cost_case = if_else(
+      hard_cost_per_sq_ft == 245,
+      "Low hard cost\n$245/sq. ft.",
+      "High hard cost\n$390/sq. ft."
+    ),
+    
+    charge_case = if_else(
+      dc_scenario ==
+        "Updated published rates; no rental reduction",
+      "No reduction",
+      "Conditional rental reduction"
+    )
+  )
+
+stopifnot(nrow(rent_hurdle_plot_data) == 8)
+
+
+# Starting rents are building-level advertised starting prices.
+# They are not confirmed lease rates or a broad sample of the market.
+
+starting_rent_lines <- clarington_gardens_starting_rents |>
+  transmute(
+    unit_type = if_else(
+      bedrooms == 1,
+      "1 bedroom",
+      "2 bedrooms"
+    ),
+    
+    observed_starting_rent = monthly_starting_rent
+  )
+
+stopifnot(
+  nrow(starting_rent_lines) == 2,
+  !anyDuplicated(starting_rent_lines$unit_type)
+)
+
+
+rent_hurdle_plot <- ggplot(
+  rent_hurdle_plot_data,
+  aes(
+    x = cost_case,
+    y = required_monthly_rent,
+    fill = charge_case
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  geom_hline(
+    data = starting_rent_lines,
+    aes(yintercept = observed_starting_rent),
+    inherit.aes = FALSE,
+    linetype = "dashed",
+    colour = "black",
+    linewidth = 0.7
+  ) +
+  facet_wrap(~ unit_type) +
+  scale_y_continuous(
+    labels = scales::label_dollar(prefix = "$"),
+    expand = expansion(mult = c(0, 0.08))
+  ) +
+  labs(
+    title = "Illustrative rents required to reach a 6% yield on cost",
+    
+    subtitle = paste(
+      "Hypothetical 45-unit project;",
+      "5% vacancy and 35% operating-expense ratio"
+    ),
+    
+    x = NULL,
+    y = "Monthly rent per unit",
+    
+    fill = "Development-charge case",
+    
+    caption = paste(
+      "Dashed lines: advertised Clarington Gardens starting rents.",
+      "Bars: modeled rent hurdles, excluding resident-paid utilities.",
+      "\nSource: Clarington Gardens listing; Altus Group (2026);",
+      "Clarington and Durham development-charge schedules;",
+      "author's calculations.",
+      "\nRental reductions are conditional; costs, unit mix, efficiency,",
+      "vacancy, expenses and yield hurdle are scenario assumptions."
+    )
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "bottom",
+    plot.caption = element_text(hjust = 0)
+  )
+
+print(rent_hurdle_plot)
+
+write_csv(
+  rent_hurdle_plot_data,
+  file.path(
+    scenario_output_dir,
+    "rent_hurdle_plot_data.csv"
+  )
+)
+
+write_csv(
+  starting_rent_lines,
+  file.path(
+    scenario_output_dir,
+    "rent_hurdle_reference_rents.csv"
+  )
+)
+
+ggsave(
+  filename = file.path(
+    scenario_output_dir,
+    "rent_hurdle_and_charge_sensitivity.png"
+  ),
+  plot = rent_hurdle_plot,
+  width = 11,
+  height = 7,
+  dpi = 600
+)
+
+# ---------------------------------------------------------------------------
+# 22. Regression-to-demographic scenario bridge
+# ---------------------------------------------------------------------------
+
+# The quadratic regression predicts 2021 senior-maintainer renter shares.
+# This step applies historical observed and modeled shares to the same
+# illustrative 2035 household estimate.
+
+# These are stock sensitivities, not forecasts of future demand,
+# prospective tenants, project capture or occupancy.
+
+quadratic_diagnostics_path <- file.path(
+  "outputs",
+  "regression",
+  "income_quadratic_diagnostics.csv"
+)
+
+quadratic_cv_path <- file.path(
+  "outputs",
+  "regression",
+  "income_quadratic_cv_predictions.csv"
+)
+
+stopifnot(
+  file.exists(quadratic_diagnostics_path),
+  file.exists(quadratic_cv_path)
+)
+
+clarington_diagnostics <- read_csv(
+  quadratic_diagnostics_path,
+  show_col_types = FALSE
+) |>
+  filter(dguid == "2021A00053518017")
+
+clarington_quadratic_cv <- read_csv(
+  quadratic_cv_path,
+  show_col_types = FALSE
+) |>
+  filter(dguid == "2021A00053518017")
+
+stopifnot(
+  nrow(clarington_diagnostics) == 1,
+  nrow(clarington_quadratic_cv) == 1,
+  !is.na(clarington_diagnostics$senior_renter_share),
+  !is.na(clarington_diagnostics$quadratic_fitted),
+  !is.na(clarington_quadratic_cv$quadratic_prediction)
+)
+
+
+# Using the existing 2035 interpolated-headship scenario.
+# Keeping the unrounded household estimate for the calculation.
+
+household_scenario <- clarington_senior_household_scenarios |>
+  filter(scenario == "Interpolated HNA headship trend")
+
+stopifnot(
+  nrow(household_scenario) == 1,
+  !is.na(household_scenario$estimated_senior_households),
+  household_scenario$estimated_senior_households > 0
+)
+
+
+regression_demographic_bridge <- tibble(
+  geography = "Clarington",
+  
+  historical_benchmark_year = 2021,
+  
+  scenario_year = 2035,
+  
+  share_benchmark = c(
+    "Observed 2021 census share",
+    "Quadratic held-out 2021 prediction",
+    "Quadratic full-sample 2021 fitted share"
+  ),
+  
+  senior_renter_share_percent = c(
+    clarington_diagnostics$senior_renter_share,
+    clarington_quadratic_cv$quadratic_prediction,
+    clarington_diagnostics$quadratic_fitted
+  ),
+  
+  illustrative_2035_senior_households =
+    household_scenario$estimated_senior_households
+) |>
+  mutate(
+    illustrative_2035_senior_renter_households =
+      illustrative_2035_senior_households *
+      senior_renter_share_percent / 100,
+    
+    illustrative_2035_senior_renter_households_rounded =
+      round(illustrative_2035_senior_renter_households),
+    
+    hypothetical_project_units =
+      sum(project_units$number_of_units)
+  )
+
+stopifnot(
+  all(!is.na(regression_demographic_bridge$senior_renter_share_percent)),
+  all(regression_demographic_bridge$senior_renter_share_percent >= 0),
+  all(regression_demographic_bridge$senior_renter_share_percent <= 100)
+)
+
+print(regression_demographic_bridge, width = Inf)
+
+write_csv(
+  regression_demographic_bridge,
+  file.path(
+    scenario_output_dir,
+    "regression_demographic_scenario_bridge.csv"
+  )
+)
+```
