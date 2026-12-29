@@ -1,3 +1,5 @@
+> **Repository reorganization:** For this guide, the project root is `academic_baseline/`. See [DATA_SETUP.md](DATA_SETUP.md) to restore missing large census inputs. The download and full workflow have not yet been verified from a clean checkout. The `supplementary_research/` directory mentioned below is not included in this repository snapshot.
+
 # Aging Demographics and Senior Rental Housing: Clarington, ON
 
 This project examines how an aging population may relate to demand for independent rental housing in Clarington, with Durham Region as context. It combines 2021 Ontario census-subdivision analysis, a quadratic-income regression and sensitivity checks, illustrative older-household scenarios, an affordability screen and a hypothetical development-economics model. Findings are exploratory and conditional: they do not establish causal effects, project-specific demand, or the viability of an actual development.
